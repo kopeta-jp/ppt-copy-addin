@@ -198,6 +198,7 @@
   }
   async function applyDimension(value,axis){
     const cm=C.dimension(value);
+    const keepAspect=$('dimension-keep-aspect').checked;
     if(cm===null||!['width','height'].includes(axis))throw new Error('寸法が不正です。');
     const result=await PowerPoint.run(async context=>{
       const shapes=await selection(context);
@@ -208,7 +209,8 @@
         const {width,height,left,top}=shape;
         if(!Number.isFinite(width)||!Number.isFinite(height)||width<=0||height<=0)throw new Error('寸法を取得できないオブジェクトがあります。');
         const points=cm*72/2.54,factor=points/(axis==='width'?width:height);
-        const w=axis==='width'?points:width*factor,h=axis==='height'?points:height*factor;
+        const w=axis==='width'?points:keepAspect?width*factor:width;
+        const h=axis==='height'?points:keepAspect?height*factor:height;
         if(!Number.isFinite(w)||!Number.isFinite(h)||w>4032||h>4032)throw new Error('変換後のサイズが大きすぎます。小さい数値を指定してください。');
         return {shape,width:w,height:h,left,top};
       });

@@ -70,8 +70,8 @@
   function parseStyles(text){
     if(typeof text!=='string'||new TextEncoder().encode(text).length>transferLimit)throw new Error('設定ファイルは256 KB以内で読み込んでください。');
     let raw;
-    try{raw=JSON.parse(text.replace(/^\uFEFF/,''));}catch(_){throw new Error('設定ファイルを読み込めません。FILE STYLEから書き出したJSONファイルを選んでください。');}
-    if(!raw||raw.format!=='FILE-STYLE'||![1,2].includes(raw.formatVersion))throw new Error('FILE STYLEの設定ファイルではないか、未対応のバージョンです。');
+    try{raw=JSON.parse(text.replace(/^\uFEFF/,''));}catch(_){throw new Error('設定ファイルを読み込めません。Style Kitから書き出したJSONファイルを選んでください。');}
+    if(!raw||raw.format!=='FILE-STYLE'||![1,2].includes(raw.formatVersion))throw new Error('Style Kitの設定ファイルではないか、未対応のバージョンです。');
     const data=raw.palette;
     if(!data||data.version!==1||!Array.isArray(data.colors)||!Array.isArray(data.fonts)||!Array.isArray(data.sizes))throw new Error('設定ファイルの登録情報が不正です。');
     if(data.dimensions!==undefined&&!Array.isArray(data.dimensions))throw new Error('設定ファイルの寸法情報が不正です。');
