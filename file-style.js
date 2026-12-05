@@ -118,9 +118,26 @@
     if(targets.length)await context.sync();
     return targets.filter(t=>['TextBox','GeometricShape'].includes(t.shape.type)).map(t=>({...t,isTextBox:t.shape.type==='TextBox',width:t.shape.width,height:t.shape.height,left:t.shape.left,top:t.shape.top}));
   }
-  const supported=s=>['GeometricShape','TextBox','Line'].includes(s.type);
+  const supported=s=>['GeometricShape','TextBox','Line','Freeform','Callout'].includes(s.type);
   const supportsFill=s=>supported(s)&&s.type!=='Line';
   const supportsLine=s=>supported(s)||s.type==='Image';
+  async function fillTargets(context,shapes){
+    const result=[];let pending=shapes.map(shape=>({shape,inGroup:false})),visited=0;
+    // Walk groups without ungrouping or rebuilding slides. Finish reads before writes.
+    for(let depth=0;pending.length;depth++){
+      if(depth>32||(visited+=pending.length)>2000)throw new Error('対象の図形が多すぎます。少数ずつ選択してください。');
+      const groups=[];
+      for(const item of pending){
+        if(item.shape.type==='Group'){
+          const children=item.shape.group.shapes;children.load('items/type');groups.push(children);
+        }else if(!(item.inGroup&&item.shape.type==='TextBox'))result.push(item.shape);
+      }
+      if(!groups.length)break;
+      await context.sync();
+      pending=groups.flatMap(children=>children.items.map(shape=>({shape,inGroup:true})));
+    }
+    return result;
+  }
   async function capture(kind){
     const values=await PowerPoint.run(async context=>{
       const shapes=await selection(context),found=[];
@@ -176,11 +193,12 @@
         skipped=Math.max(0,shapes.length-(ranges.coveredCount??ranges.length));
         tableCellCount=ranges.tableCellCount||0;
       }else{
+        const objects=target==='fill'?await fillTargets(context,shapes):shapes;
         if(target==='line'){
           shapes.filter(supportsLine).forEach(s=>s.lineFormat.load('visible,weight,transparency'));
           await context.sync();
         }
-        for(const shape of shapes){if(!(target==='fill'?supportsFill(shape):supportsLine(shape))){skipped++;continue;}
+        for(const shape of objects){if(!(target==='fill'?supportsFill(shape):supportsLine(shape))){skipped++;continue;}
           if(target==='fill')shape.fill.setSolidColor(value);else {
             const line=shape.lineFormat;
             const newLine=line.visible!==true;
