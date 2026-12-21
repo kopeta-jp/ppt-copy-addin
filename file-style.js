@@ -121,7 +121,7 @@
   const supported=s=>['GeometricShape','TextBox','Line','Freeform','Callout'].includes(s.type);
   const supportsFill=s=>supported(s)&&s.type!=='Line';
   const supportsLine=s=>supported(s)||s.type==='Image';
-  async function fillTargets(context,shapes){
+  async function selectedLeaves(context,shapes){
     const result=[];let pending=shapes.map(shape=>({shape,inGroup:false})),visited=0;
     // Walk groups without ungrouping or rebuilding slides. Finish reads before writes.
     for(let depth=0;pending.length;depth++){
@@ -130,7 +130,7 @@
       for(const item of pending){
         if(item.shape.type==='Group'){
           const children=item.shape.group.shapes;children.load('items/type');groups.push(children);
-        }else if(!(item.inGroup&&item.shape.type==='TextBox'))result.push(item.shape);
+        }else result.push(item);
       }
       if(!groups.length)break;
       await context.sync();
@@ -193,7 +193,10 @@
         skipped=Math.max(0,shapes.length-(ranges.coveredCount??ranges.length));
         tableCellCount=ranges.tableCellCount||0;
       }else{
-        const objects=target==='fill'?await fillTargets(context,shapes):shapes;
+        const objects=target==='fill'
+          ? (await selectedLeaves(context,shapes))
+            .filter(({shape,inGroup})=>!inGroup||shape.type!=='TextBox').map(({shape})=>shape)
+          : shapes;
         if(target==='line'){
           shapes.filter(supportsLine).forEach(s=>s.lineFormat.load('visible,weight,transparency'));
           await context.sync();
@@ -241,6 +244,118 @@
     });
     status(`${result.count}件の${axis==='width'?'横幅':'縦幅'}を${cm} cmに変更。${result.skipped?` 対象外：${result.skipped}件。`:''}`,'success');
   }
+  const scaleTextTypes=new Set(['TextBox','GeometricShape','Freeform','Callout']);
+  const scaleShapeTypes=new Set([...scaleTextTypes,'Group','Image','Line']);
+  const textMargins=['leftMargin','rightMargin','topMargin','bottomMargin'];
+
+  async function planFontScale(context,ranges,factor){
+    const updates=[];
+    let pending=ranges.map(range=>({range,full:range,start:0,length:range.text.length}));
+    let probes=0;
+    while(pending.length){
+      const next=[];
+      for(const part of pending){
+        const size=part.range.font.size;
+        if(Number.isFinite(size)&&size>0){
+          const scaledSize=Math.round(size*factor*100)/100;
+          if(scaledSize<1||scaledSize>4000)throw new Error('変更後の文字サイズが範囲外です。倍率を調整してください。');
+          updates.push({font:part.range.font,size:scaledSize});
+          continue;
+        }
+        const text=part.full.text.slice(part.start,part.start+part.length);
+        if(/^[\r\n\v]*$/.test(text))continue;
+        // Keep a UTF-16 surrogate pair together when probing mixed sizes.
+        let half=Math.floor(part.length/2);
+        const code=text.charCodeAt(half);
+        if(code>=0xDC00&&code<=0xDFFF)half+=(half+1<part.length?1:-1);
+        if(half<=0)throw new Error('一部の文字サイズを取得できませんでした。');
+        next.push({full:part.full,start:part.start,length:half},
+          {full:part.full,start:part.start+half,length:part.length-half});
+      }
+      if((probes+=next.length)>4000)throw new Error('文字の書式が多いため、一度に選ぶ図形を減らしてください。');
+      pending=[];
+      for(let offset=0;offset<next.length;offset+=256){
+        const batch=next.slice(offset,offset+256);
+        for(const part of batch){
+          part.range=part.full.getSubstring(part.start,part.length);
+          part.range.font.load('size');
+        }
+        await context.sync();
+        pending.push(...batch);
+      }
+    }
+    return updates;
+  }
+
+  async function scaleSelection(value){
+    const percent=Number(value);
+    if(!Number.isFinite(percent)||percent<1||percent>1000)throw new Error('倍率は1〜1000%で入力してください。');
+    if(!Office.context.requirements.isSetSupported('PowerPointApi','1.10'))throw new Error('スケールにはPowerPointApi 1.10以上が必要です。');
+    const factor=percent/100;
+    const count=await PowerPoint.run(async context=>{
+      const shapes=await selection(context);
+      if(!shapes.length)throw new Error('拡大・縮小する図形やグループを選択してください。');
+      const leaves=await selectedLeaves(context,shapes);
+      if(shapes.some(shape=>!scaleShapeTypes.has(shape.type))||
+         leaves.some(({shape})=>!scaleShapeTypes.has(shape.type))){
+        throw new Error('表やグラフなど、スケール対象外のオブジェクトが含まれています。');
+      }
+      if(factor===1)return 0;
+
+      for(const shape of shapes)shape.load('width,height,left,top');
+      const frames=leaves.filter(({shape})=>scaleTextTypes.has(shape.type))
+        .map(({shape})=>shape.getTextFrameOrNullObject());
+      for(const frame of frames)frame.load('hasText');
+      await context.sync();
+      const left=Math.min(...shapes.map(shape=>shape.left));
+      const top=Math.min(...shapes.map(shape=>shape.top));
+      const geometry=shapes.map(shape=>({
+        shape,
+        width:shape.width*factor,
+        height:shape.height*factor,
+        left:left+(shape.left-left)*factor,
+        top:top+(shape.top-top)*factor,
+      }));
+      if(geometry.some(p=>![p.width,p.height,p.left,p.top].every(Number.isFinite)||p.width<0||p.height<0)){
+        throw new Error('選択したオブジェクトの位置や寸法を取得できません。');
+      }
+      const textFrames=frames.filter(frame=>!frame.isNullObject&&frame.hasText);
+      const ranges=textFrames.map(frame=>{
+        frame.load(['autoSizeSetting',...textMargins]);
+        const range=frame.textRange;
+        range.load('text');
+        range.font.load('size');
+        return range;
+      });
+      if(ranges.length)await context.sync();
+      const fontUpdates=await planFontScale(context,ranges,factor);
+      const frameUpdates=textFrames.map(frame=>({
+        frame,
+        disableAutoSize:frame.autoSizeSetting==='AutoSizeShapeToFitText',
+        margins:textMargins.filter(key=>Number.isFinite(frame[key])).map(key=>[key,frame[key]*factor]),
+      }));
+
+      // Read and validate the full selection before editing it.
+      for(const {frame,disableAutoSize} of frameUpdates){
+        if(disableAutoSize)frame.autoSizeSetting='AutoSizeNone';
+      }
+      // Only resize selected roots. PowerPoint transfers each group transform to its descendants.
+      for(const {shape,width,height,left,top} of geometry){
+        shape.width=width;
+        shape.height=height;
+        shape.left=left;
+        shape.top=top;
+      }
+      for(const {frame,margins} of frameUpdates){
+        for(const [key,margin] of margins)frame[key]=margin;
+      }
+      for(const {font,size} of fontUpdates)font.size=size;
+      await context.sync();
+      return shapes.length;
+    });
+    status(count?`${count}件を${percent}%にスケールしました。`:'100%：サイズは変わりません。','success');
+  }
+
   async function roundedSelection(context){
     if(!Office.context.requirements.isSetSupported('PowerPointApi','1.10'))throw new Error('角丸の操作にはPowerPointApi 1.10以上が必要です。');
     const shapes=await selection(context);
@@ -402,6 +517,7 @@
     $('font-form').addEventListener('submit',e=>{e.preventDefault();action(()=>register('fonts',$('font-name').value,$('font-label').value));});
     $('size-form').addEventListener('submit',e=>{e.preventDefault();action(()=>register('sizes',$('font-size').value,''));});
     $('dimension-form').addEventListener('submit',e=>{e.preventDefault();action(()=>register('dimensions',$('dimension-value').value,''));});
+    $('scale-form').addEventListener('submit',e=>{e.preventDefault();action(()=>scaleSelection($('scale-percent').value));});
     $('capture-color').addEventListener('click',()=>action(()=>capture('colors')));
     $('capture-font').addEventListener('click',()=>action(()=>capture('fonts')));
     $('capture-size').addEventListener('click',()=>action(()=>capture('sizes')));
