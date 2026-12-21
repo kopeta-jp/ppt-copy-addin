@@ -20,10 +20,15 @@
         const apply=document.createElement(kind==='colors'||kind==='dimensions'?'div':'button');apply.className=kind==='colors'?'color-card':kind==='dimensions'?'dimension-card':'apply';
         if(kind!=='colors')apply.title='選択したオブジェクトに適用';
         if(kind==='colors'){const swatch=document.createElement('span');swatch.className='swatch';swatch.style.backgroundColor=item.value;apply.append(swatch);}
-        const text=document.createElement('span');text.className='label';text.textContent=item.label;
+        const label=kind==='fonts'?item.value:item.label;
+        const text=document.createElement('span');text.className='label';text.textContent=label;
         if(kind==='roundings')text.textContent+=item.mode==='radius'?` · 半径 ${(item.value*25.4/72).toFixed(2)} mm`:'（旧・再登録）';
-        const value=document.createElement('small');value.textContent=kind==='sizes'?`${item.value} pt`:kind==='dimensions'?`${item.value} cm`:item.value;
-        if(kind!=='roundings'&&(!['sizes','dimensions'].includes(kind)||item.label!==value.textContent))text.append(value);apply.append(text);
+        if(kind!=='fonts'&&kind!=='roundings'){
+          const value=document.createElement('small');
+          value.textContent=kind==='sizes'?`${item.value} pt`:kind==='dimensions'?`${item.value} cm`:item.value;
+          if(!['sizes','dimensions'].includes(kind)||label!==value.textContent)text.append(value);
+        }
+        apply.append(text);
         if(kind==='colors'){
           const actions=document.createElement('div');actions.className='color-actions';
           for(const [target,label,icon] of [['text','文字','T'],['fill','塗り','■'],['line','線','□']]){
@@ -43,7 +48,7 @@
           }
           apply.append(actions);
         }else apply.addEventListener('click',()=>action(()=>kind==='roundings'?applyRounding(item):applyStyle(kind,item.value)));
-        const remove=document.createElement('button');remove.className='delete';remove.textContent='削除';remove.setAttribute('aria-label',item.label+'を削除');
+        const remove=document.createElement('button');remove.className='delete';remove.textContent='削除';remove.setAttribute('aria-label',label+'を削除');
         remove.addEventListener('click',()=>action(async()=>{await refresh();const next=C.clean(palette);const at=next[kind].findIndex(x=>x.value===item.value&&(kind!=='roundings'||x.mode===item.mode));if(at>=0)next[kind].splice(at,1);await persist(next);}));
         entry.append(apply,remove);list.append(entry);
       });
@@ -167,8 +172,15 @@
       }
       return [...new Set(found.map(v=>kind==='colors'?C.color(v):v).filter(Boolean))];
     });
-    if(!values.length)throw new Error('登録できる色・フォント・サイズがありません。対象を選ぶか、手入力してください。');
-    await refresh();let next=palette;values.forEach(v=>{next=C.add(next,kind,v,kind==='colors'?$('color-name').value:kind==='fonts'?$('font-label').value:'');});await persist(next);
+    if(!values.length){
+      if(kind==='fonts')throw new Error('選択範囲のフォントを取得できませんでした。');
+      throw new Error('登録できる値がありません。対象を選ぶか、手入力してください。');
+    }
+    await refresh();
+    let next=palette;
+    const label=kind==='colors'?$('color-name').value:'';
+    for(const value of values)next=C.add(next,kind,value,label);
+    await persist(next);
   }
   async function applyStyle(kind,value,target){
     const result=await PowerPoint.run(async context=>{
@@ -514,7 +526,6 @@
     $('picker').addEventListener('input',()=>{$('hex').value=$('picker').value.toUpperCase();});
     $('hex').addEventListener('input',()=>{const color=C.color($('hex').value);if(color)$('picker').value=color;});
     $('color-form').addEventListener('submit',e=>{e.preventDefault();action(()=>register('colors',$('hex').value,$('color-name').value));});
-    $('font-form').addEventListener('submit',e=>{e.preventDefault();action(()=>register('fonts',$('font-name').value,$('font-label').value));});
     $('size-form').addEventListener('submit',e=>{e.preventDefault();action(()=>register('sizes',$('font-size').value,''));});
     $('dimension-form').addEventListener('submit',e=>{e.preventDefault();action(()=>register('dimensions',$('dimension-value').value,''));});
     $('scale-form').addEventListener('submit',e=>{e.preventDefault();action(()=>scaleSelection($('scale-percent').value));});
