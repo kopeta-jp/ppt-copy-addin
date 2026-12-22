@@ -368,9 +368,9 @@
     status(count?`${count}件を${percent}%にスケールしました。`:'100%：サイズは変わりません。','success');
   }
 
-  async function roundedSelection(context){
+  async function roundedSelection(context,selected){
     if(!Office.context.requirements.isSetSupported('PowerPointApi','1.10'))throw new Error('角丸の操作にはPowerPointApi 1.10以上が必要です。');
-    const shapes=await selection(context);
+    const shapes=selected??await selection(context);
     const geometric=shapes.filter(s=>s.type==='GeometricShape');
     geometric.forEach(s=>s.load('id,name,width,height,left,top,rotation,zOrderPosition'));await context.sync();
     const rounded=[],rectangles=[],geometry=new Map();
@@ -439,9 +439,11 @@
     const radius=item.value;
     if(C.rounding(radius)===null)throw new Error('角丸の設定が不正です。');
     const result=await PowerPoint.run(async context=>{
-      const {shapes,rounded,rectangles,geometry}=await roundedSelection(context);
+      const shapes=await selection(context);
+      if(shapes.some(shape=>shape.type==='Image'))return {convert:true};
+      const {rounded,rectangles,geometry}=await roundedSelection(context,shapes);
       if(rectangles.length)return {convert:true};
-      if(!rounded.length)throw new Error('角丸四角形を選択してください。');
+      if(!rounded.length)throw new Error('画像または四角形を選択してください。');
       const values=rounded.map(shape=>{
         const short=Math.min(shape.width,shape.height);
         if(!Number.isFinite(short)||short<=0)throw new Error('図形の寸法を取得できません。');
@@ -462,7 +464,8 @@
   async function applyXml(kind,value){
     const replace=$('round-replace').checked;
     const result=await window.FileStyleXml.apply({kind,value},{replace,status});
-    status(`${result.count}件を${replace?'反映':'変更済みコピーに反映'}。${result.slides}スライド。リンクは引き継ぎ対象外です。`,'warning');
+    const skipped=result.skipped?` 対象外：${result.skipped}件。`:'';
+    status(`${result.count}件を${replace?'反映':'変更済みコピーに反映'}。${result.slides}スライド。${skipped}リンクは引き継ぎ対象外です。`,'warning');
   }
   async function fitToSlide(){
     if(!Office.context.requirements.isSetSupported('PowerPointApi','1.10'))throw new Error('スライドサイズの取得にはPowerPointApi 1.10以上が必要です。');

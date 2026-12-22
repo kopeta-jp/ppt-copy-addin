@@ -11,6 +11,8 @@
     });
   }
   function match(list,target){
+    const kind=target.type==='Image'?'pic':'sp';
+    list=list.filter(record=>record.node.localName===kind);
     const same=r=>r.box&&['left','top','width','height'].every(k=>Math.abs(r.box[k]-target[k])<.15);
     let found=list.filter(r=>r.id===String(target.id)&&same(r)&&(r.name===target.name||r.order===target.zOrderPosition));
     if(found.length!==1)found=list.filter(r=>r.name===target.name&&same(r));
@@ -18,6 +20,35 @@
     if(found.length>1)found=found.filter(r=>r.order===target.zOrderPosition);
     if(found.length!==1)throw new Error('図形を照合できません。グループを解除して再試行してください。');
     return found[0];
+  }
+  function imageCrop(node){
+    const fill=child(node,'blipFill');
+    const crop=child(fill,'srcRect');
+    return ['l','t','r','b'].map(edge=>{
+      const value=crop?.getAttribute(edge)||'0';
+      return value.endsWith('%')?Number(value.slice(0,-1))*1000:Number(value);
+    });
+  }
+  function embeddedPicture(node){
+    const blip=child(child(node,'blipFill'),'blip');
+    return blip&&Array.from(blip.attributes).some(attr=>attr.localName==='embed'&&attr.namespaceURI&&attr.value);
+  }
+  function isMedia(node){
+    const props=child(child(node,'nvPicPr'),'nvPr');
+    return ['videoFile','audioFile','quickTimeFile','media'].some(name=>descendants(props,name).length);
+  }
+  function ensurePictureGeometry(doc,props){
+    const current=child(props,'prstGeom');
+    if(current)return current;
+    const custom=child(props,'custGeom');
+    const transform=child(props,'xfrm');
+    const namespace=(custom||transform)?.namespaceURI;
+    const prefix=(custom||transform)?.prefix;
+    if(!namespace)throw new Error('画像のトリミング枠を確認できません。');
+    const geom=doc.createElementNS(namespace,prefix?`${prefix}:prstGeom`:'prstGeom');
+    if(custom)props.replaceChild(geom,custom);
+    else props.insertBefore(geom,transform.nextSibling);
+    return geom;
   }
   async function transform(base64,targets,operation){
     if(operation.kind!=='round'||!Number.isFinite(operation.value)||operation.value<0)throw new Error('指定値が不正です。');
@@ -27,20 +58,37 @@
     const seen=new Set();
     for(const target of targets){
       const r=match(list,target);if(seen.has(r.order))continue;seen.add(r.order);
-      const node=r.node,body=child(node,'txBody'),props=child(node,'spPr'),geom=props&&child(props,'prstGeom');
-      {
-        if(!geom||!['rect','roundRect'].includes(geom.getAttribute('prst'))){skipped++;continue;}
-        const short=Math.min(r.box.width,r.box.height);
-        if(operation.value>short/2+1e-7)throw new Error('登録半径が収まらない図形があります。小さい半径を登録してください。');
-        if(!Number.isFinite(short)||short<=0)throw new Error('図形サイズが不正です。');
-        const ns=geom.namespaceURI,prefix=geom.prefix||'a';geom.setAttribute('prst','roundRect');
-        let av=child(geom,'avLst');if(!av){av=doc.createElementNS(ns,`${prefix}:avLst`);geom.insertBefore(av,geom.firstChild);}
-        while(av.firstChild)av.removeChild(av.firstChild);
-        const gd=doc.createElementNS(ns,`${prefix}:gd`),adjustment=Math.round(operation.value/short*100000);gd.setAttribute('name','adj');gd.setAttribute('fmla',`val ${adjustment}`);av.appendChild(gd);
-        checks.push({order:r.order,kind:'round',value:adjustment,text:body?descendants(body,'t').map(n=>n.textContent).join(''):''});
+      const node=r.node,body=child(node,'txBody'),props=child(node,'spPr');
+      const picture=target.type==='Image';
+      let geom=child(props,'prstGeom');
+      if(picture?(!props||!embeddedPicture(node)||isMedia(node)):!['rect','roundRect'].includes(geom?.getAttribute('prst'))){
+        skipped++;
+        continue;
       }
+      const short=Math.min(r.box.width,r.box.height);
+      if(!Number.isFinite(short)||short<=0)throw new Error('画像または図形のサイズを取得できません。');
+      if(operation.value>short/2+1e-7)throw new Error('登録半径が収まらない画像または図形があります。小さい半径を登録してください。');
+      if(picture)geom=ensurePictureGeometry(doc,props);
+      const ns=geom.namespaceURI;
+      const qualified=name=>geom.prefix?`${geom.prefix}:${name}`:name;
+      geom.setAttribute('prst','roundRect');
+      let guides=child(geom,'avLst');
+      if(!guides){
+        guides=doc.createElementNS(ns,qualified('avLst'));
+        geom.insertBefore(guides,geom.firstChild);
+      }
+      while(guides.firstChild)guides.removeChild(guides.firstChild);
+      const adjustment=Math.round(operation.value/short*100000);
+      const guide=doc.createElementNS(ns,qualified('gd'));
+      guide.setAttribute('name','adj');
+      guide.setAttribute('fmla',`val ${adjustment}`);
+      guides.appendChild(guide);
+      checks.push({
+        order:r.order,value:adjustment,text:descendants(body,'t').map(n=>n.textContent).join(''),
+        ...(picture?{picture:true,box:r.box,crop:imageCrop(node)}:{}),
+      });
     }
-    if(!checks.length)throw new Error('四角形または角丸四角形を選択してください。');
+    if(!checks.length)throw new Error('スライドに埋め込まれた画像、または四角形を選択してください。');
     zip.file(paths[0],new XMLSerializer().serializeToString(doc));
     // Keep unrelated ZIP members untouched. Hyperlink validation/remapping is out of scope.
     return {base64:await zip.generateAsync({type:'base64',compression:'DEFLATE'}),checks,count:checks.length,skipped};
@@ -50,7 +98,16 @@
     if(!path)throw new Error('挿入結果を確認できません。');
     const doc=parse(await zip.file(path).async('string')),list=records(doc);
     for(const check of checks){
-      const node=list.find(r=>r.order===check.order)?.node;if(!node)throw new Error('挿入後の図形がありません。');
+      const record=list[check.order];
+      const node=record?.node;
+      if(!node)throw new Error('挿入後の画像または図形がありません。');
+      if(check.picture){
+        if(node.localName!=='pic'||!embeddedPicture(node))throw new Error('挿入後の画像を確認できません。');
+        if(!record.box||!Object.keys(check.box).every(key=>Math.abs(record.box[key]-check.box[key])<=.15)||
+            !imageCrop(node).every((value,index)=>Math.abs(value-check.crop[index])<=1)){
+          throw new Error('挿入後の画像の位置・寸法またはトリミングが一致しません。');
+        }
+      }
       const text=descendants(child(node,'txBody')||node,'t').map(n=>n.textContent).join('');
       if(text!==check.text)throw new Error('挿入後の文字が一致しません。');
       {
@@ -64,8 +121,8 @@
     if(!Office.context.requirements.isSetSupported('PowerPointApi','1.8'))throw new Error('PowerPointApi 1.8以上が必要です。');
     return PowerPoint.run(async context=>{
       const selected=context.presentation.getSelectedShapes();selected.load('items/id,items/name,items/type,items/left,items/top,items/width,items/height,items/zOrderPosition');await context.sync();
-      const targets=selected.items.filter(s=>['GeometricShape'].includes(s.type));
-      if(!targets.length)throw new Error('文字のある図形または四角形を選択してください。');
+      const targets=selected.items.filter(s=>s.type==='GeometricShape'||s.type==='Image');
+      if(!targets.length)throw new Error('画像または四角形を選択してください。');
       const owners=targets.map(shape=>({shape,slide:shape.getParentSlide()}));owners.forEach(o=>o.slide.load('id'));await context.sync();
       const groups=new Map();for(const o of owners){if(!groups.has(o.slide.id))groups.set(o.slide.id,{slide:o.slide,targets:[]});
         const meta={};for(const key of ['id','name','type','left','top','width','height','zOrderPosition'])meta[key]=o.shape[key];groups.get(o.slide.id).targets.push(meta);
@@ -87,7 +144,8 @@
         context.presentation.setSelectedSlides([added[0].id]);await context.sync();completed++;
         count+=group.count;
       }}catch(error){if(completed)throw new Error(`${completed}スライドは処理済みです。${error.message}`);throw error;}
-      return {count,slides:completed,replace};
+      const skipped=selected.items.length-targets.length+prepared.reduce((total,group)=>total+group.skipped,0);
+      return {count,slides:completed,replace,skipped};
     });
   }
   root.FileStyleXml={transform,verify,apply};
