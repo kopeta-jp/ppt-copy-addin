@@ -1,67 +1,357 @@
 (function(){
   'use strict';
   const C=window.FileStyleCore;
+  if(!C?.textStyle){
+    document.addEventListener('DOMContentLoaded',()=>{
+      const notice=document.getElementById('status');
+      notice.textContent='更新ファイルが揃っていません。file-style-core.js の配置を確認してください。';
+      notice.className='error';
+    });
+    return;
+  }
+  let review=null;
   let palette=C.clean(null), ready=false, busy=false, exportUrl=null, slideBlob=null, slideUrl=null, audit=null;
   const $=id=>document.getElementById(id);
-  function status(message,type=''){ $('status').textContent=message;$('status').className=type; }
-  function controls(){document.querySelectorAll('button').forEach(b=>b.disabled=!ready||busy);$('round-replace').disabled=!ready||busy;$('slide-retry').disabled=!ready||busy||!slideBlob;if(audit)audit.controls(ready&&!busy);}
+  let panel='style-panel',lastPanel=panel,statusTimer,needsRefresh=false;
+  const scrollPositions=new Map();
+  let keyShape=null,anchor=0;
+  const kinds=['textStyles','colors','fonts','sizes','dimensions','roundings'];
+  function status(message,type=''){
+    clearTimeout(statusTimer);
+    $('status').textContent=message;
+    $('status').className=type;
+    $('feedback').hidden=!message;
+    $('feedback').setAttribute('data-tone',type);
+    $('dismiss-status').hidden=!type||!ready;
+    if(type==='success')statusTimer=setTimeout(()=>{$('feedback').hidden=true;},3500);
+  }
+  function controls(){
+    const locked=!ready||busy;
+    document.querySelectorAll('button:not(dialog button):not(#dismiss-status),input:not([readonly]),select').forEach(b=>{
+      b.disabled=locked||b.hasAttribute('data-boundary');
+    });
+    $('slide-retry').disabled=locked||!slideBlob;
+    if(audit)audit.controls(!locked);
+    if(review)review.controls(!locked);
+  }
   async function action(fn){
     if(!ready||busy)return;
-    busy=true;controls();
-    try{await fn();}catch(error){console.error(error);status(error.message||'処理に失敗しました。','error');}
-    finally{busy=false;controls();}
+    const before=document.activeElement;
+    busy=true;controls();status('処理中…');
+    try{await fn();}
+    catch(error){console.error(error);status(error.message||'処理に失敗しました。','error');}
+    finally{
+      if(needsRefresh){
+        needsRefresh=false;
+        try{await refresh();}catch(_){status('登録内容を更新できません。設定から再読み込みしてください。','warning');}
+      }
+      busy=false;controls();
+      if($('status').textContent==='処理中…')status('');
+      if(before?.isConnected&&document.activeElement===document.body)before.focus({preventScroll:true});
+    }
+  }
+  function switchPanel(next){
+    if(panel===next)return;
+    if(next==='settings-panel'){lastPanel=panel;renderManager();renderLibrary();}
+    scrollPositions.set(panel,$('workspace').scrollTop);
+    panel=next;
+    for(const id of ['style-panel','image-panel','audit-panel','settings-panel'])$(id).hidden=id!==panel;
+    document.querySelectorAll('nav button,#settings').forEach(b=>b.setAttribute('aria-pressed',String(b.getAttribute('aria-controls')===panel)));
+    $('workspace').scrollTop=scrollPositions.get(panel)||0;
+    status('');
+  }
+  function toggleDrawer(button,open){
+    const fields=$(button.getAttribute('aria-controls'));
+    fields.hidden=!open;
+    button.setAttribute('aria-expanded',String(open));
+    button.textContent=open?'−':'＋';
+    if(open)fields.querySelector('input:not([type=color])')?.focus();
+    else button.focus({preventScroll:true});
+  }
+  function confirmAction(title,detail,verb){
+    return new Promise(resolve=>{
+      const dialog=$('confirmation');
+      $('question').textContent=title;$('detail').textContent=detail;
+      $('proceed').textContent=verb;
+      if(!dialog.showModal){resolve(false);status('確認画面を開けないため、中止しました。','warning');return;}
+      dialog.returnValue='';
+      dialog.addEventListener('close',()=>resolve(dialog.returnValue==='yes'),{once:true});
+      dialog.showModal();
+    });
+  }
+  function bindUI(){
+    document.querySelectorAll('nav button').forEach(button=>button.addEventListener('click',()=>switchPanel(button.getAttribute('aria-controls'))));
+    $('settings').addEventListener('click',()=>switchPanel(panel==='settings-panel'?lastPanel:'settings-panel'));
+    $('settings-done').addEventListener('click',()=>{switchPanel(lastPanel);$('settings').focus();});
+    $('dismiss-status').addEventListener('click',()=>status(''));
+    $('abort').addEventListener('click',()=>$('confirmation').close('no'));
+    $('proceed').addEventListener('click',()=>$('confirmation').close('yes'));
+    document.querySelectorAll('[data-anchor]').forEach(button=>button.addEventListener('click',()=>{
+      anchor=Number(button.getAttribute('data-anchor'));
+      document.querySelectorAll('[data-anchor]').forEach(b=>b.setAttribute('aria-pressed',String(button===b)));
+      $('anchor-name').textContent='基準点　'+button.title;
+    }));
+    document.querySelectorAll('[data-factor]').forEach(button=>button.addEventListener('click',()=>{
+      $('scale-percent').value=button.getAttribute('data-factor');action(()=>scaleSelection($('scale-percent').value));
+    }));
+    $('fit-inside').addEventListener('click',()=>action(()=>fitToSlide(true)));
+    $('fit-cover').addEventListener('click',()=>action(coverSlide));
+    $('grid-form').addEventListener('submit',e=>{e.preventDefault();action(arrangeImages);});
+    $('text-style-form').addEventListener('submit',event=>{event.preventDefault();action(captureTextStyle);});
+    $('key-capture').addEventListener('click',()=>action(captureKey));
+    $('key-clear').addEventListener('click',()=>displayKey(null));
+    document.querySelectorAll('[data-key]').forEach(button=>button.addEventListener('click',()=>action(()=>applyKey(button.getAttribute('data-key')))));
+    bindLibrary();
+    $('manage-kind').addEventListener('change',renderManager);
+    $('slide-close').addEventListener('click',()=>{clearSlide();status('');$('slide-copy').focus();});
+    document.querySelectorAll('.expand').forEach(button=>{
+      const fields=$(button.getAttribute('aria-controls'));
+      button.addEventListener('click',()=>toggleDrawer(button,fields.hidden));
+      fields.addEventListener('keydown',event=>{if(event.key==='Escape')toggleDrawer(button,false);});
+    });
+    for(const id of ['round-copy','round-replace'])$(id).addEventListener('change',()=>{$('replace-notice').hidden=!$('round-replace').checked;});
+    $('rounding-fields').addEventListener('submit',event=>{event.preventDefault();action(captureRounding);});
+  }
+  // Explicit snapshots only. Never store slide bytes, text or audit results here.
+  let libraryUrl=null;
+  const libraryPrefix=()=>String(Office.context.partitionKey||'')+'|fileStyle.b7d69d54.library.v1/';
+  const libraryKey=name=>libraryPrefix()+name;
+  function readSnapshot(name){
+    const raw=window.localStorage.getItem(libraryKey(name));
+    if(!raw)throw new Error('案件を読み込めません。設定を開き直してください。');
+    return {raw,data:C.parseStyles(raw)};
+  }
+  function countStyles(data){
+    return kinds.reduce((n,kind)=>n+data[kind].length,0);
+  }
+  function describeSet(data){
+    return [['文字スタイル',data.textStyles],['色',data.colors],['フォント',data.fonts],
+      ['サイズ',data.sizes],['角丸',data.roundings],['寸法',data.dimensions]]
+      .filter(([,items])=>items.length).map(([name,items])=>name+'\u00a0'+items.length).join('・');
+  }
+  function clearLibraryDownload(){
+    if(libraryUrl)URL.revokeObjectURL(libraryUrl);
+    libraryUrl=null;$('library-download').hidden=true;$('library-download').removeAttribute('href');
+  }
+  function showSet(){
+    clearLibraryDownload();
+    const name=$('library-select').value;
+    const selected=!!name;
+    $('library-items').hidden=!selected;$('library-empty').hidden=selected;
+    if(!selected)return;
+    try{
+      const {data}=readSnapshot(name);
+      $('library-count').textContent=describeSet(data);
+    }catch(error){$('library-count').textContent=error.message;}
+  }
+  function renderLibrary(preferred){
+    const select=$('library-select'),current=preferred||select.value;
+    select.replaceChildren();
+    try{
+      const storage=window.localStorage,prefix=libraryPrefix(),names=[];
+      for(let i=0;i<storage.length;i++){
+        const key=storage.key(i);
+        if(key?.startsWith(prefix))names.push(key.slice(prefix.length));
+      }
+      for(const name of names.sort((a,b)=>a.localeCompare(b,'ja'))){
+        const option=document.createElement('option');option.value=name;option.textContent=name;select.append(option);
+      }
+      if(names.includes(current))select.value=current;
+      $('library-empty').textContent='この端末に保存した案件はありません。';
+      showSet();
+    }catch(_){
+      $('library-items').hidden=true;$('library-empty').hidden=false;
+      $('library-empty').textContent='端末保存を利用できません。「スタイルの移行」をお使いください。';
+    }
+  }
+  function writeSet(name,data,expected){
+    const raw=C.exportStyles(data),key=libraryKey(name);
+    if(window.localStorage.getItem(key)!==expected)throw new Error('別の画面で案件が変更されました。設定を開き直してください。');
+    try{window.localStorage.setItem(key,raw);}
+    catch(_){throw new Error('端末に保存できません。「スタイルの移行」から書き出してください。');}
+    renderLibrary(name);
+    status('この端末に「'+name+'」を保存しました。','success');
+  }
+  async function saveSet(overwrite){
+    const name=overwrite?$('library-select').value:$('library-name').value.trim();
+    if(!name||name.length>60)throw new Error('案件名を入力してください。');
+    const previous=window.localStorage.getItem(libraryKey(name));
+    if(!overwrite&&previous!==null)throw new Error('同名の案件があります。別名で保存するか、上書き保存を選択してください。');
+    if(overwrite&&previous===null)throw new Error('案件が変更されました。設定を開き直してください。');
+    await refresh();
+    if(!countStyles(palette))throw new Error('先にこの資料で書式を登録してください。');
+    if(overwrite&&!await confirmAction('案件を上書きしますか？','端末の「'+name+'」を、今の資料の登録内容に更新します。','上書き'))return;
+    writeSet(name,palette,previous);
+    $('library-name').value='';
+  }
+  async function useSet(replace){
+    const name=$('library-select').value;
+    const {raw,data}=readSnapshot(name);
+    if(!countStyles(data))throw new Error('この案件には登録内容がありません。');
+    if(!replace){await importText(raw);return;}
+    await refresh();
+    const initial=JSON.stringify(palette);
+    if(!await confirmAction('この資料の登録内容を入れ替えますか？','「'+name+'」の設定に入れ替えます。現在の登録内容は消えます。スライド上の文字や図形は変更しません。','入れ替える'))return;
+    await refresh();
+    if(JSON.stringify(palette)!==initial||window.localStorage.getItem(libraryKey(name))!==raw)throw new Error('確認中に内容が変更されました。もう一度お試しください。');
+    // Older, retired spacing data has no controls and stays attached to its source document.
+    data.lineSpacings=palette.lineSpacings;
+    await persist(data);
+    if(C.bytes(data)<C.warning)status('「'+name+'」の設定に入れ替えました。閉じる前に ⌘S','success');
+  }
+  async function removeSet(){
+    const name=$('library-select').value,key=libraryKey(name);
+    const before=window.localStorage.getItem(key);
+    if(!name||!before)throw new Error('案件を選択してください。');
+    if(!await confirmAction('保存した案件を削除しますか？','この端末の「'+name+'」を削除します。資料の登録内容は残ります。','削除'))return;
+    if(window.localStorage.getItem(key)!==before)throw new Error('保存内容が変更されました。もう一度確認してください。');
+    window.localStorage.removeItem(key);renderLibrary();status('端末から案件を削除しました。','success');
+  }
+  function bindLibrary(){
+    $('library-form').addEventListener('submit',e=>{e.preventDefault();action(()=>saveSet(false));});
+    $('library-select').addEventListener('change',showSet);
+    $('library-load').addEventListener('click',()=>action(()=>useSet(false)));
+    $('library-replace').addEventListener('click',()=>action(()=>useSet(true)));
+    $('library-remove').addEventListener('click',()=>action(removeSet));
+    $('library-update').addEventListener('click',()=>action(()=>saveSet(true)));
+    $('library-export').addEventListener('click',()=>action(async()=>{
+      const name=$('library-select').value,{raw}=readSnapshot(name);
+      clearLibraryDownload();
+      libraryUrl=URL.createObjectURL(new Blob([raw],{type:'application/json;charset=utf-8'}));
+      const link=$('library-download');
+      link.href=libraryUrl;link.download='style-kit-'+name.replace(/[\\/:*?"<>|]/g,'_')+'.json';
+      link.hidden=false;link.click();status('案件の設定を書き出しました。','success');
+    }));
+    window.addEventListener('storage',event=>{
+      if(panel==='settings-panel'&&!busy&&(!event.key||event.key.startsWith(libraryPrefix())))renderLibrary();
+    });
+    window.addEventListener('unload',clearLibraryDownload);
+  }
+  function itemName(kind,item){
+    if(kind==='textStyles')return item.label+' · '+item.name+' · '+item.size+' pt · '+item.color;
+    if(kind==='fonts')return item.value;
+    if(kind==='roundings')return item.mode==='radius'?
+      item.label+' · '+(item.value*25.4/72).toFixed(2)+' mm':item.label+'（旧・再登録）';
+    if(kind==='colors'&&item.label!==item.value)return item.label+' '+item.value;
+    return item.label;
+  }
+  function swatch(value){
+    const sample=document.createElement('span');
+    sample.className='swatch';sample.style.backgroundColor=value;return sample;
+  }
+  function empty(list){
+    const p=document.createElement('p');p.className='hint';p.textContent='未登録';list.append(p);
+  }
+  async function manage(kind,item,delta){
+    const name=itemName(kind,item);
+    if(!delta&&!await confirmAction('登録を削除しますか？',name+' をこのファイルの一覧から削除します。','削除'))return;
+    await refresh();
+    const next=C.clean(palette),items=next[kind];
+    const at=items.findIndex(x=>x.value===item.value&&x.mode===item.mode);
+    if(at<0||items[at].label!==item.label||at+delta<0||at+delta>=items.length)throw new Error('一覧が更新されました。内容を確認してください。');
+    const [moved]=items.splice(at,1);
+    if(delta)items.splice(at+delta,0,moved);
+    await persist(next);
+    if(C.bytes(next)<C.warning)status((delta?'並べ替えました。':'登録を削除しました。')+' 閉じる前に ⌘S','success');
+    $('manage-list').children[Math.min(at+delta,items.length-1)]?.scrollIntoView?.({block:'nearest'});
+  }
+  function renderManager(){
+    const kind=$('manage-kind').value||'colors',list=$('manage-list');
+    const offset=list.scrollTop;
+    list.replaceChildren();
+    if(!palette[kind].length)empty(list);
+    palette[kind].forEach((item,i)=>{
+      const name=itemName(kind,item);
+      const entry=document.createElement('div');entry.className='entry manage-entry';
+      if(kind==='colors')entry.append(swatch(item.value));
+      const title=document.createElement('span');title.className='manage-title';title.textContent=name;
+      const actions=document.createElement('div');actions.className='manage-actions';
+      for(const [delta,glyph,label] of [[-1,'↑','上へ移動'],[1,'↓','下へ移動'],[0,'削除','削除']]){
+        const button=document.createElement('button');
+        button.textContent=glyph;button.setAttribute('aria-label',name+'を'+label);
+        button.title=label;
+        if(!delta)button.className='delete';
+        if(i+delta<0||i+delta>=palette[kind].length){
+          button.setAttribute('data-boundary','');button.disabled=true;
+        }
+        button.addEventListener('click',()=>action(()=>manage(kind,item,delta)));
+        actions.append(button);
+      }
+      entry.append(title,actions);list.append(entry);
+    });
+    list.scrollTop=offset;
   }
   function render(){
-    for(const kind of ['colors','fonts','sizes','dimensions','roundings']){
+    for(const kind of kinds){
       const list=$(kind);list.replaceChildren();
-      if(!palette[kind].length){const p=document.createElement('p');p.className='hint';p.textContent='未登録';list.append(p);}
-      palette[kind].forEach((item,index)=>{
+      if(!palette[kind].length)empty(list);
+      palette[kind].forEach(item=>{
         const entry=document.createElement('div');entry.className='entry';
-        const apply=document.createElement(kind==='colors'||kind==='dimensions'?'div':'button');apply.className=kind==='colors'?'color-card':kind==='dimensions'?'dimension-card':'apply';
-        if(kind!=='colors')apply.title='選択したオブジェクトに適用';
-        if(kind==='colors'){const swatch=document.createElement('span');swatch.className='swatch';swatch.style.backgroundColor=item.value;apply.append(swatch);}
+        const apply=document.createElement(kind==='colors'||kind==='dimensions'?'div':'button');
+        apply.className=kind==='colors'?'color-card':kind==='dimensions'?'dimension-card':'apply';
+        apply.title=itemName(kind,item);
+        if(kind==='colors')apply.append(swatch(item.value));
         const label=kind==='fonts'?item.value:item.label;
         const text=document.createElement('span');text.className='label';text.textContent=label;
-        if(kind==='roundings')text.textContent+=item.mode==='radius'?` · 半径 ${(item.value*25.4/72).toFixed(2)} mm`:'（旧・再登録）';
-        if(kind!=='fonts'&&kind!=='roundings'){
+        if(kind==='textStyles'){
+          const sample=document.createElement('span');sample.className='sample';
+          sample.textContent='Aa';sample.style.color=item.color;sample.setAttribute('aria-hidden','true');
+          const rgb=parseInt(item.color.slice(1),16);
+          const brightness=((rgb>>16)*299+((rgb>>8)&255)*587+(rgb&255)*114)/1000;
+          if(brightness>160)sample.style.backgroundColor='#35445c';
+          sample.style.fontFamily=JSON.stringify(item.name)+',sans-serif';
+          apply.append(sample);
+          const pt=document.createElement('small');pt.textContent=item.size+' pt';text.append(pt);
+          apply.setAttribute('aria-label',itemName(kind,item));
+        }else if(kind==='roundings'&&item.mode==='radius'){
+          const corner=document.createElement('span');corner.className='corner';corner.setAttribute('aria-hidden','true');
+          corner.style.borderTopLeftRadius=Math.min(18,item.value*1.25)+'px';
+          apply.append(corner);
+          text.textContent=(item.value*25.4/72).toFixed(2)+' mm';
+          if(!/^丸み \d+$/.test(label)){
+            const name=document.createElement('small');name.textContent=label;text.append(name);
+          }
+          apply.setAttribute('aria-label',itemName(kind,item));
+        }else if(kind==='roundings')text.textContent=itemName(kind,item);
+        else if(kind!=='fonts'){
           const value=document.createElement('small');
           value.textContent=kind==='sizes'?`${item.value} pt`:kind==='dimensions'?`${item.value} cm`:item.value;
-          if(!['sizes','dimensions'].includes(kind)||label!==value.textContent)text.append(value);
+          if(label!==value.textContent)text.append(value);
         }
         apply.append(text);
         if(kind==='colors'){
           const actions=document.createElement('div');actions.className='color-actions';
-          for(const [target,label,icon] of [['text','文字','T'],['fill','塗り','■'],['line','線','□']]){
-            const button=document.createElement('button');button.className='color-action';
-            button.title=`${item.value}を${label}に適用`;button.setAttribute('aria-label',`${item.label}を${label}に適用`);
-            const symbol=document.createElement('span');symbol.className='action-icon';symbol.textContent=icon;symbol.setAttribute('aria-hidden','true');
-            const caption=document.createElement('span');caption.textContent=label;button.append(symbol,caption);
+          for(const [target,caption] of [['text','文字'],['fill','塗り'],['line','線']]){
+            const button=document.createElement('button');button.className='color-action';button.textContent=caption;
+            button.title=`${item.value}を${caption}に適用`;button.setAttribute('aria-label',`${item.label}を${caption}に適用`);
             button.addEventListener('click',()=>action(()=>applyStyle(kind,item.value,target)));actions.append(button);
           }
           apply.append(actions);
         }else if(kind==='dimensions'){
           const actions=document.createElement('div');actions.className='dimension-actions';
-          for(const [axis,label] of [['width','横幅'],['height','縦幅']]){
-            const button=document.createElement('button');button.textContent=label;
-            button.setAttribute('aria-label',`${label}を${item.value} cmに合わせる`);
+          for(const [axis,caption] of [['width','横幅'],['height','縦幅']]){
+            const button=document.createElement('button');button.textContent=caption;
+            button.setAttribute('aria-label',`${caption}を${item.value} cmに合わせる`);
             button.addEventListener('click',()=>action(()=>applyDimension(item.value,axis)));actions.append(button);
           }
           apply.append(actions);
-        }else apply.addEventListener('click',()=>action(()=>kind==='roundings'?applyRounding(item):applyStyle(kind,item.value)));
-        const remove=document.createElement('button');remove.className='delete';remove.textContent='削除';remove.setAttribute('aria-label',label+'を削除');
-        remove.addEventListener('click',()=>action(async()=>{await refresh();const next=C.clean(palette);const at=next[kind].findIndex(x=>x.value===item.value&&(kind!=='roundings'||x.mode===item.mode));if(at>=0)next[kind].splice(at,1);await persist(next);}));
-        entry.append(apply,remove);list.append(entry);
+        }else apply.addEventListener('click',()=>action(()=>kind==='roundings'?applyRounding(item):applyStyle(kind,kind==='textStyles'?item:item.value)));
+        entry.append(apply);list.append(entry);
       });
     }
+    if(panel==='settings-panel')renderManager();
+    if(review)review.update();
     const size=C.bytes(palette);$('capacity').textContent=`登録データ：約 ${(size/1024).toFixed(1)} KB`;
     controls();
   }
   function callback(method){return new Promise((resolve,reject)=>method(result=>result.status===Office.AsyncResultStatus.Succeeded?resolve():reject(new Error(result.error?.message||'ファイル内の登録情報にアクセスできませんでした。'))));}
   async function refresh(){
     await callback(cb=>Office.context.document.settings.refreshAsync(cb));
-    palette=C.clean(Office.context.document.settings.get(C.key));render();
+    const current=C.clean(Office.context.document.settings.get(C.key));
+    if(JSON.stringify(current)!==JSON.stringify(palette)){palette=current;render();}
   }
   async function persist(next){
+    if(JSON.stringify(next)===JSON.stringify(palette)){status('登録済みです。','success');return;}
     const size=C.bytes(next);if(size>C.limit)throw new Error('登録データが64 KBを超えました。保存を停止しました。');
     const settings=Office.context.document.settings,previous=settings.get(C.key);
     settings.set(C.key,next);
@@ -86,10 +376,10 @@
     await refresh();
     const merged=C.mergeStyles(palette,incoming);
     const a=merged.added;
-    if(a.colors+a.fonts+a.sizes+a.dimensions+a.roundings===0){status(a.lineSpacings?'行間機能は廃止されています。登録情報は変更していません。':'すべて登録済みでした。登録情報は変更していません。','success');return;}
+    if(a.colors+a.fonts+a.sizes+a.dimensions+a.roundings+a.textStyles===0){status(a.lineSpacings?'行間機能は廃止されています。登録情報は変更していません。':'すべて登録済みでした。登録情報は変更していません。','success');return;}
     await persist(merged.palette);
     const large=C.bytes(merged.palette)>=C.warning;
-    status(`追加：色 ${a.colors}・フォント ${a.fonts}・サイズ ${a.sizes}・寸法 ${a.dimensions}・角丸 ${a.roundings}。${large?'登録データが32 KBを超えています。':''} ⌘Sで保存。`,large?'warning':'success');
+    status(`追加：文字スタイル ${a.textStyles}・色 ${a.colors}・フォント ${a.fonts}・サイズ ${a.sizes}・寸法 ${a.dimensions}・角丸 ${a.roundings}。${large?'登録データが32 KBを超えています。':''} ⌘Sで保存。`,large?'warning':'success');
   }
   async function textTargets(context,shapes){
     const selected=context.presentation.getSelectedTextRangeOrNullObject();selected.load('text');await context.sync();
@@ -104,9 +394,10 @@
     for(const table of tables){
       for(let row=0;row<table.rowCount;row++)for(let col=0;col<table.columnCount;col++){
         const cell=table.getCellOrNullObject(row,col);cell.load('text');cells.push(cell);
+        if(cells.length%256===0)await context.sync();
       }
     }
-    if(cells.length)await context.sync();
+    if(cells.length%256)await context.sync();
     const validCells=cells.filter(c=>!c.isNullObject);
     for(const cell of validCells)ranges.push({font:cell.font,cell,text:cell.text});
     ranges.tableCellCount=validCells.length;
@@ -154,7 +445,11 @@
       }
       {
         const ranges=await textTargets(context,shapes);if(!ranges.length&&kind!=='colors')throw new Error('文字のあるオブジェクト、または文字範囲を選択してください。');
-        const property=kind==='fonts'?'name':kind==='sizes'?'size':'color';ranges.forEach(r=>r.font.load(property));await context.sync();
+        const property=kind==='fonts'?'name':kind==='sizes'?'size':'color';
+        for(let i=0;i<ranges.length;i+=256){
+          for(const r of ranges.slice(i,i+256))r.font.load(property);
+          await context.sync();
+        }
         let chars=0;const fragments=[],cellFragments=[];
         for(const range of ranges){
           if(range.cell&&range.text.length===0)continue;
@@ -164,10 +459,25 @@
         }
         if(cellFragments.length){await context.sync();cellFragments.forEach(cell=>cell.textRuns.forEach(run=>{if(run.font?.[property])found.push(run.font[property]);}));}
         if(fragments.length){
-          await context.sync();const parts=[];
-          for(const range of fragments){chars+=range.text.length;if(chars>4000)throw new Error('書式が混在した文字が4,000文字を超えています。登録したい部分を範囲選択してください。');
-            for(let i=0;i<range.text.length;i++){const p=range.getSubstring(i,1);p.font.load(property);parts.push(p);}}
-          await context.sync();parts.forEach(p=>{if(p.font[property])found.push(p.font[property]);});
+          await context.sync();
+          chars=fragments.reduce((total,range)=>total+range.text.length,0);
+          if(chars>4000)throw new Error('書式が混在した文字が4,000文字を超えています。登録したい部分を範囲選択してください。');
+          const parts=[];
+          async function collect(){
+            if(!parts.length)return;
+            await context.sync();
+            parts.forEach(p=>{if(p.font[property])found.push(p.font[property]);});
+            parts.length=0;
+          }
+          for(const range of fragments){
+            let at=0;
+            for(const ch of range.text){
+              const part=range.getSubstring(at,ch.length);at+=ch.length;
+              part.font.load(property);parts.push(part);
+              if(parts.length>=256)await collect();
+            }
+          }
+          await collect();
         }
       }
       return [...new Set(found.map(v=>kind==='colors'?C.color(v):v).filter(Boolean))];
@@ -178,21 +488,101 @@
     }
     await refresh();
     let next=palette;
-    const label=kind==='colors'?$('color-name').value:'';
+    const label=kind==='colors'&&!$('color-form').hidden?$('color-name').value:'';
     for(const value of values)next=C.add(next,kind,value,label);
     await persist(next);
+  }
+  async function captureTextStyle(){
+    const label=$('text-style-name').value.trim();
+    const style=await PowerPoint.run(async context=>{
+      const ranges=await textTargets(context,await selection(context));
+      if(!ranges.length)throw new Error('登録する文字を選択してください。');
+      for(let i=0;i<ranges.length;i+=128){
+        ranges.slice(i,i+128).forEach(r=>r.font.load('name,size,color'));await context.sync();
+      }
+      const styles=ranges.filter(r=>!r.cell||r.text).map(r=>C.textStyle(r.font,label));
+      if(!styles.length||styles.some(s=>s.value!==styles[0].value))throw new Error('同じ書式の文字を選択してください。');
+      return styles[0];
+    });
+    await register('textStyles',style,label);
+    $('text-style-name').value='';
+  }
+  function displayKey(sample){
+    keyShape=sample;
+    $('key-options').hidden=!sample;
+    $('key-label').textContent=sample?sample.label:'未設定';
+    document.querySelectorAll('[data-key]').forEach(btn=>{
+      const value=sample?.[btn.getAttribute('data-key')];
+      if(value==null)btn.setAttribute('data-boundary','');
+      else btn.removeAttribute('data-boundary');
+      btn.disabled=value==null;
+    });
+  }
+  async function captureKey(){
+    const sample=await PowerPoint.run(async context=>{
+      const shapes=await selection(context);
+      if(shapes.length!==1)throw new Error('基準にするオブジェクトを1つ選択してください。');
+      const shape=shapes[0],s={};
+      shape.load('name,width,height');
+      const line=supportsLine(shape)?shape.lineFormat:null;
+      if(line)line.load('visible,weight');
+      const frame=scaleTextTypes.has(shape.type)?shape.getTextFrameOrNullObject():null;
+      if(frame)frame.load('hasText');
+      await context.sync();
+      if(['Image','GeometricShape','TextBox'].includes(shape.type)&&shape.width>0&&shape.height>0){
+        s.width=shape.width;s.height=shape.height;s.both=true;
+      }
+      if(line?.visible&&line.weight>0)s.line=line.weight;
+      if(frame&&!frame.isNullObject&&frame.hasText){
+        const font=frame.textRange.font;font.load('size');await context.sync();
+        if(C.size(font.size)!=null)s.size=font.size;
+      }
+      if(shape.type==='GeometricShape'&&Office.context.requirements.isSetSupported('PowerPointApi','1.10')){
+        const {rounded,geometry}=await roundedSelection(context,shapes);
+        if(rounded.length===1)s.round=await radiusOf(context,shape,geometry);
+      }
+      if(!Object.keys(s).length)throw new Error('基準に使える寸法や書式を取得できません。');
+      const cm=v=>(v*2.54/72).toFixed(2);
+      s.label=(shape.name||'選択した図形')+(s.width?' · '+cm(s.width)+' × '+cm(s.height)+' cm':'');
+      return s;
+    });
+    displayKey(sample);status('基準を取得しました。合わせる対象を選択してください。','success');
+  }
+  async function applyKey(axis){
+    const sample=keyShape;
+    if(sample?.[axis]==null)throw new Error('基準を設定してください。');
+    if(axis==='size')return applyStyle('sizes',sample.size);
+    if(axis==='round')return applyRounding(sample.round);
+    if(axis==='line'){
+      const count=await PowerPoint.run(async context=>{
+        const shapes=await selection(context),lines=shapes.filter(supportsLine).map(s=>s.lineFormat);
+        lines.forEach(l=>l.load('visible'));await context.sync();
+        const active=lines.filter(l=>l.visible);
+        if(!active.length)throw new Error('線のあるオブジェクトを選択してください。');
+        active.forEach(l=>l.weight=sample.line);await context.sync();return active.length;
+      });
+      status(count+'件の線幅を合わせました。','success');return;
+    }
+    return applyDimension(0,axis,sample);
   }
   async function applyStyle(kind,value,target){
     const result=await PowerPoint.run(async context=>{
       const shapes=await selection(context);let count=0,skipped=0,tableCellCount=0,heightFitCount=0;
-      if(kind==='fonts'||kind==='sizes'||target==='text'){
+      if(kind==='fonts'||kind==='sizes'||kind==='textStyles'||target==='text'){
         const ranges=await textTargets(context,shapes);if(!ranges.length)throw new Error('文字のあるオブジェクト、または文字範囲を選択してください。');
-        const sizeTargets=kind==='sizes'?await textSizeTargets(context,ranges):[];
+        const sizeTargets=kind==='sizes'||kind==='textStyles'?await textSizeTargets(context,ranges):[];
         const fit=sizeTargets.filter(item=>item.isTextBox);
         // Disable any previous shape-to-text fit before changing text size.
         // Geometric shapes stay fixed; text boxes fit their unwrapped text in both dimensions.
         for(const item of sizeTargets)item.frame.autoSizeSetting='AutoSizeNone';
-        for(const range of ranges){if(kind==='fonts')range.font.name=value;else if(kind==='sizes')range.font.size=value;else range.font.color=value;count++;}
+        for(const range of ranges){
+          if(kind==='textStyles'){
+            range.font.name=value.name;range.font.size=value.size;range.font.color=value.color;
+          }else if(kind==='fonts')range.font.name=value;
+          else if(kind==='sizes')range.font.size=value;
+          else range.font.color=value;
+          count++;
+        }
         for(const item of fit){item.frame.wordWrap=false;item.frame.autoSizeSetting='AutoSizeShapeToFitText';}
         if(sizeTargets.length){
           await context.sync();
@@ -229,31 +619,33 @@
     });
     status(`${result.count}件に適用。${result.tableCellCount?` 表：${result.tableCellCount}セル。`:''}${result.skipped?` 対象外：${result.skipped}件。`:''}`,'success');
   }
-  async function applyDimension(value,axis){
+  async function applyDimension(value,axis,reference=null){
     const cm=C.dimension(value);
     const keepAspect=$('dimension-keep-aspect').checked;
-    if(cm===null||!['width','height'].includes(axis))throw new Error('寸法が不正です。');
+    if(!reference&&(cm===null||!['width','height'].includes(axis)))throw new Error('寸法が不正です。');
     const result=await PowerPoint.run(async context=>{
       const shapes=await selection(context);
-      const targets=shapes.filter(s=>['Image','GeometricShape'].includes(s.type));
+      const targets=shapes.filter(s=>['Image','GeometricShape'].includes(s.type)||(reference&&s.type==='TextBox'));
       if(!targets.length)throw new Error('画像または図形を選択してください。');
       targets.forEach(s=>s.load('width,height,left,top'));await context.sync();
       const plans=targets.map(shape=>{
         const {width,height,left,top}=shape;
         if(!Number.isFinite(width)||!Number.isFinite(height)||width<=0||height<=0)throw new Error('寸法を取得できないオブジェクトがあります。');
-        const points=cm*72/2.54,factor=points/(axis==='width'?width:height);
+        if(axis==='both')return {shape,width:reference.width,height:reference.height,left,top};
+        const points=reference?reference[axis]:cm*72/2.54,factor=points/(axis==='width'?width:height);
         const w=axis==='width'?points:keepAspect?width*factor:width;
         const h=axis==='height'?points:keepAspect?height*factor:height;
         if(!Number.isFinite(w)||!Number.isFinite(h)||w>4032||h>4032)throw new Error('変換後のサイズが大きすぎます。小さい数値を指定してください。');
         return {shape,width:w,height:h,left,top};
       });
-      const frames=plans.filter(p=>p.shape.type==='GeometricShape').map(p=>p.shape.getTextFrameOrNullObject());
+      const frames=plans.filter(p=>['GeometricShape','TextBox'].includes(p.shape.type)).map(p=>p.shape.getTextFrameOrNullObject());
       frames.forEach(f=>f.load('hasText'));if(frames.length)await context.sync();
       // Prevent text autofit from overriding the explicitly requested shape dimensions.
       frames.filter(f=>!f.isNullObject&&f.hasText).forEach(f=>f.autoSizeSetting='AutoSizeNone');
       for(const p of plans){p.shape.width=p.width;p.shape.height=p.height;p.shape.left=p.left;p.shape.top=p.top;}
       await context.sync();return {count:plans.length,skipped:shapes.length-plans.length};
     });
+    if(reference){status(result.count+'件を基準の寸法に合わせました。'+(result.skipped?' 対象外：'+result.skipped+'件。':''),'success');return;}
     status(`${result.count}件の${axis==='width'?'横幅':'縦幅'}を${cm} cmに変更。${result.skipped?` 対象外：${result.skipped}件。`:''}`,'success');
   }
   const scaleTextTypes=new Set(['TextBox','GeometricShape','Freeform','Callout']);
@@ -319,8 +711,9 @@
         .map(({shape})=>shape.getTextFrameOrNullObject());
       for(const frame of frames)frame.load('hasText');
       await context.sync();
-      const left=Math.min(...shapes.map(shape=>shape.left));
-      const top=Math.min(...shapes.map(shape=>shape.top));
+      const x=Math.min(...shapes.map(s=>s.left)),y=Math.min(...shapes.map(s=>s.top));
+      const right=Math.max(...shapes.map(s=>s.left+s.width)),bottom=Math.max(...shapes.map(s=>s.top+s.height));
+      const left=x+(right-x)*(anchor%3)/2,top=y+(bottom-y)*Math.floor(anchor/3)/2;
       const geometry=shapes.map(shape=>({
         shape,
         width:shape.width*factor,
@@ -420,19 +813,22 @@
     if(rounded.some(s=>s.adjustments.count!==1))throw new Error('対応していない角丸設定が含まれています。');
     return {shapes,rounded,rectangles,geometry};
   }
+  async function radiusOf(context,shape,geometry){
+      const result=shape.adjustments.get(0);await context.sync();
+      if(C.rounding(result.value)===null)throw new Error('角丸の設定を取得できません。');
+      const short=Math.min(shape.width,shape.height),ratio=geometry.get(shape).ratio;
+      if(!Number.isFinite(short)||short<=0)throw new Error('図形の寸法を取得できません。');
+      const rawRatio=geometry.get(shape).rawRatio,scale=rawRatio>0?result.value/rawRatio:1;
+      if(!Number.isFinite(scale)||scale<=0)throw new Error('丸みの調整値と半径を対応づけられません。');
+      return {value:ratio*short,scale,mode:'radius'};
+  }
   async function captureRounding(){
     const captured=await PowerPoint.run(async context=>{
       const {shapes,rounded,geometry}=await roundedSelection(context);
       if(shapes.length!==1||rounded.length!==1)throw new Error('基準の角丸四角形を1つだけ選択してください。');
-      const result=rounded[0].adjustments.get(0);await context.sync();
-      if(C.rounding(result.value)===null)throw new Error('角丸の設定を取得できません。');
-      const shape=rounded[0],short=Math.min(shape.width,shape.height),ratio=geometry.get(shape).ratio;
-      if(!Number.isFinite(short)||short<=0)throw new Error('図形の寸法を取得できません。');
-      const rawRatio=geometry.get(shape).rawRatio,scale=rawRatio>0?result.value/rawRatio:1;
-      if(!Number.isFinite(scale)||scale<=0)throw new Error('丸みの調整値と半径を対応づけられません。');
-      return {radius:ratio*short,scale};
+      return radiusOf(context,rounded[0],geometry);
     });
-    await refresh();await persist(C.add(palette,'roundings',captured.radius,$('rounding-name').value,{mode:'radius',scale:captured.scale}));
+    await refresh();await persist(C.add(palette,'roundings',captured.value,$('rounding-fields').hidden?'':$('rounding-name').value,{mode:'radius',scale:captured.scale}));
   }
   async function applyRounding(item){
     if(item.mode!=='radius')throw new Error('旧設定には半径情報がありません。基準の角丸を再登録してください。');
@@ -463,11 +859,56 @@
   }
   async function applyXml(kind,value){
     const replace=$('round-replace').checked;
-    const result=await window.FileStyleXml.apply({kind,value},{replace,status});
+    const result=await window.FileStyleXml.apply({kind,value},{replace,status,
+      confirmReplace:()=>confirmAction('元のスライドを置換しますか？','変更後のコピーを検証してから元のスライドを削除します。リンクやアニメーションは引き継げない場合があります。','置換する')
+    });
+    if(result.cancelled){status('置換を中止しました。','success');return;}
     const skipped=result.skipped?` 対象外：${result.skipped}件。`:'';
     status(`${result.count}件を${replace?'反映':'変更済みコピーに反映'}。${result.slides}スライド。${skipped}リンクは引き継ぎ対象外です。`,'warning');
   }
-  async function fitToSlide(){
+  async function arrangeImages(){
+    if(!Office.context.requirements.isSetSupported('PowerPointApi','1.10'))throw new Error('PowerPointApi 1.10以上が必要です。');
+    const cols=Number($('grid-cols').value),dx=Number($('grid-x').value)*72/25.4,dy=Number($('grid-y').value)*72/25.4;
+    if(!Number.isInteger(cols)||cols<1||cols>100||![dx,dy].every(n=>Number.isFinite(n)&&n>=0))throw new Error('列数と間隔を確認してください。');
+    const count=await PowerPoint.run(async context=>{
+      const chosen=await selection(context),pics=chosen.filter(s=>s.type==='Image');
+      if(pics.length<2||pics.length!==chosen.length)throw new Error('画像だけを2点以上選択してください。');
+      const page=context.presentation.pageSetup;
+      page.load('slideWidth,slideHeight');pics.forEach(p=>p.load('top,left,width,height,rotation'));await context.sync();
+      if(pics.some(p=>p.rotation%360||!(p.width>0&&p.height>0)))throw new Error('回転のない画像を選んでください。');
+      // Work in slide coordinates. Keep the selection's top-left where possible.
+      const n=Math.min(cols,pics.length),rows=Math.ceil(pics.length/n);
+      const pw=page.slideWidth,ph=page.slideHeight;
+      const availableW=(pw-(n-1)*dx)/n,availableH=(ph-(rows-1)*dy)/rows;
+      if(!(availableW>0&&availableH>0))throw new Error('間隔が広すぎます。列数や間隔を小さくしてください。');
+      const w=Math.min(availableW,Math.max(...pics.map(p=>p.width)));
+      const h=Math.min(availableH,Math.max(...pics.map(p=>p.height*w/p.width)));
+      const x=Math.max(0,Math.min(...pics.map(p=>p.left),pw-n*w-(n-1)*dx));
+      const y=Math.max(0,Math.min(...pics.map(p=>p.top),ph-rows*h-(rows-1)*dy));
+      const sorted=pics.slice().sort((a,b)=>a.top-b.top||a.left-b.left);
+      const plans=[];
+      for(let row=0;row<rows;row++){
+        const current=sorted.slice(row*n,row*n+n).sort((a,b)=>a.left-b.left);
+        current.forEach((p,col)=>{
+          const factor=Math.min(w/p.width,h/p.height),width=p.width*factor,height=p.height*factor;
+          plans.push({p,width,height,left:x+col*(w+dx)+(w-width)/2,top:y+row*(h+dy)+(h-height)/2});
+        });
+      }
+      if(plans.some(p=>![p.width,p.height,p.left,p.top].every(Number.isFinite)||p.width<.1||p.height<.1))throw new Error('配置できる大きさを確保できません。');
+      for(const p of plans){p.p.width=p.width;p.p.height=p.height;p.p.left=p.left;p.p.top=p.top;}
+      await context.sync();return pics.length;
+    });
+    status(count+'点を'+Math.min(cols,count)+'列に整列しました。','success');
+  }
+  async function coverSlide(){
+    if(!Office.context.requirements.isSetSupported('PowerPointApi','1.10'))throw new Error('PowerPointApi 1.10以上が必要です。');
+    const result=await window.FileStyleXml.apply({kind:'cover'},{status,
+      confirmCopy:()=>confirmAction('画像を全面に配置しますか？','縦横比を保って中央でトリミングします。元のスライドを残し、変更したコピーを追加します。','コピーに適用')
+    });
+    if(result.cancelled){status('');return;}
+    status('スライドのコピーに適用しました。リンクは引き継ぎ対象外です。','warning');
+  }
+  async function fitToSlide(inside=false){
     if(!Office.context.requirements.isSetSupported('PowerPointApi','1.10'))throw new Error('スライドサイズの取得にはPowerPointApi 1.10以上が必要です。');
     const result=await PowerPoint.run(async context=>{
       const page=context.presentation.pageSetup;page.load('slideWidth,slideHeight');
@@ -475,13 +916,24 @@
       if(!Number.isFinite(page.slideWidth)||!Number.isFinite(page.slideHeight)||page.slideWidth<=0||page.slideHeight<=0)throw new Error('スライドサイズを取得できません。');
       const targets=shapes.filter(s=>['Image','GeometricShape','TextBox','Group'].includes(s.type));
       if(!targets.length)throw new Error('画像または図形を選択してください。');
+      const plans=[];
+      if(inside){
+        targets.forEach(s=>s.load('width,height,rotation'));await context.sync();
+        for(const s of targets){
+          if(!(s.width>0&&s.height>0)||s.rotation%360)throw new Error('回転のない画像または図形を選択してください。');
+          const f=Math.min(page.slideWidth/s.width,page.slideHeight/s.height);
+          plans.push({s,width:s.width*f,height:s.height*f});
+        }
+      }else targets.forEach(s=>plans.push({s,width:page.slideWidth,height:page.slideHeight}));
       const frames=targets.filter(s=>['GeometricShape','TextBox'].includes(s.type)).map(s=>s.getTextFrameOrNullObject());
       frames.forEach(f=>f.load('hasText'));if(frames.length)await context.sync();
       frames.filter(f=>!f.isNullObject).forEach(f=>f.autoSizeSetting='AutoSizeNone');
-      for(const shape of targets){shape.width=page.slideWidth;shape.height=page.slideHeight;shape.left=0;shape.top=0;}
+      for(const {s,width,height} of plans){
+        s.width=width;s.height=height;s.left=(page.slideWidth-width)/2;s.top=(page.slideHeight-height)/2;
+      }
       await context.sync();return {count:targets.length,skipped:shapes.length-targets.length};
     });
-    status(`${result.count}件をスライド全面に合わせました。${result.skipped?` 対象外：${result.skipped}件。`:''}`,'success');
+    status(`${result.count}件を${inside?'スライド内に収めました':'スライド全面に合わせました'}。${result.skipped?` 対象外：${result.skipped}件。`:''}`,'success');
   }
   function writeSlide(blobPromise){
     if(typeof navigator==='undefined'||!navigator.clipboard||typeof navigator.clipboard.write!=='function'||typeof ClipboardItem==='undefined')throw new Error('画像コピー非対応');
@@ -500,28 +952,36 @@
       const result=slides.items[0].getImageAsBase64({width:2560});await context.sync();
       if(!result.value)throw new Error('画像を生成できませんでした。');
       const base64=result.value.replace(/^data:image\/png;base64,/, '').replace(/\s/g,'');
-      const binary=atob(base64),bytes=Uint8Array.from(binary,c=>c.charCodeAt(0));
+      const binary=atob(base64),bytes=new Uint8Array(binary.length);
+      for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);
       if([137,80,78,71,13,10,26,10].some((v,i)=>bytes[i]!==v))throw new Error('PNG画像を生成できませんでした。');
-      const blob=new Blob([bytes],{type:'image/png'});
-      slideBlob=blob;slideUrl=URL.createObjectURL(blob);
-      $('slide-preview').src=slideUrl;$('slide-download').href=slideUrl;
-      $('slide-download').download=`slide-${Date.now()}.png`;
-      return blob;
+      return new Blob([bytes],{type:'image/png'});
     });
     // Invoke clipboard.write in the click turn; WebKit can accept a promised PNG.
     let copied;
     try{copied=Promise.resolve(writeSlide(rendered)).then(()=>true,()=>false);}catch(_){copied=Promise.resolve(false);}
-    await rendered;
-    if(await copied){status('画像をコピーしました。⌘Vで貼り付け。','success');}
-    else{$('slide-fallback').hidden=false;status('直接コピー不可。再コピー・右クリック・PNG保存を利用してください。','warning');}
+    const blob=await rendered;
+    if(await copied){status('画像をコピーしました。⌘Vで貼り付け。','success');return;}
+    slideBlob=blob;slideUrl=URL.createObjectURL(blob);
+    $('slide-preview').src=slideUrl;$('slide-download').href=slideUrl;
+    $('slide-download').download=`slide-${Date.now()}.png`;
+    $('slide-fallback').hidden=false;$('workspace').scrollTop=0;
+    status('直接コピーできません。再コピー・右クリック・PNG保存をお試しください。','warning');
   }
   async function retrySlide(){
     if(!slideBlob)return;
-    try{await writeSlide(Promise.resolve(slideBlob));status('画像をコピーしました。⌘Vで貼り付け。','success');}
+    try{await writeSlide(Promise.resolve(slideBlob));clearSlide();status('画像をコピーしました。⌘Vで貼り付け。','success');}
     catch(_){$('slide-fallback').hidden=false;status('画像の右クリックまたはPNG保存を利用してください。','warning');}
   }
   document.addEventListener('DOMContentLoaded',()=>{
+    bindUI();
+    if(!window.FileStyleAudit||!window.Office){status('読み込みに失敗しました。アドインを開き直してください。','error');return;}
     audit=window.FileStyleAudit.create({status,action});
+    if(window.FileStyleReview)review=window.FileStyleReview.create({status,action,getPalette:()=>palette,register});
+    else{
+      $('review-scan').setAttribute('data-boundary','');
+      $('review-summary').textContent='file-style-review.js を読み込めません。更新ファイルを確認してください。';
+    }
     $('fit-to-slide').addEventListener('click',()=>action(fitToSlide));
     $('capture-rounding').addEventListener('click',()=>action(captureRounding));
     $('slide-copy').addEventListener('click',()=>action(copySlide));
@@ -550,8 +1010,8 @@
         if(info.host!==Office.HostType.PowerPoint)throw new Error('PowerPointのアドインとして開いてください。');
         if(!Office.context.requirements.isSetSupported('PowerPointApi','1.8'))throw new Error('PowerPointApi 1.8以上が必要です。');
         palette=C.clean(Office.context.document.settings.get(C.key));ready=true;render();
-        status('準備完了');
-        Office.context.document.settings.addHandlerAsync(Office.EventType.SettingsChanged,()=>{if(!busy)action(async()=>{await refresh();status('登録情報を更新しました。');});},result=>{if(result.status!==Office.AsyncResultStatus.Succeeded)console.info('SettingsChanged unavailable; manual refresh supported.');});
+        status('');
+        Office.context.document.settings.addHandlerAsync(Office.EventType.SettingsChanged,()=>{if(busy)needsRefresh=true;else action(refresh);},result=>{if(result.status!==Office.AsyncResultStatus.Succeeded)console.info('SettingsChanged unavailable; manual refresh supported.');});
       }catch(e){status(e.message,'error');}
     }).catch(e=>status(e.message,'error'));
   });

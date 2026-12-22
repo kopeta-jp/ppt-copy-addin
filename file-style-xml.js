@@ -50,14 +50,43 @@
     else props.insertBefore(geom,transform.nextSibling);
     return geom;
   }
+  function coverImage(doc,r,operation){
+    const node=r.node,props=child(node,'spPr'),xfrm=child(props,'xfrm');
+    const fill=child(node,'blipFill'),stretch=child(fill,'stretch'),rect=child(stretch,'fillRect');
+    const geom=child(props,'prstGeom');
+    if(!embeddedPicture(node)||isMedia(node)||!stretch||!xfrm||
+      (geom&&geom.getAttribute('prst')!=='rect')||child(props,'custGeom')||
+      Number(xfrm.getAttribute('rot'))%21600000||
+      (rect&&['l','t','r','b'].some(k=>parseFloat(rect.getAttribute(k)))))throw new Error('回転や特殊な切り抜きのない、埋め込み画像を選択してください。');
+    const w=operation.width,h=operation.height,ratio=r.box.width/r.box.height;
+    const [l,t,right,b]=imageCrop(node);
+    const visibleX=100000-l-right,visibleY=100000-t-b;
+    if(![ratio,w,h,visibleX,visibleY].every(n=>Number.isFinite(n)&&n>0))throw new Error('画像の寸法を取得できません。');
+    const dx=(1-Math.min(1,w/h/ratio))*visibleX/2,dy=(1-Math.min(1,h/w*ratio))*visibleY/2;
+    const crop=[l+dx,t+dy,right+dx,b+dy].map(Math.round);
+    if(crop[0]+crop[2]>=100000||crop[1]+crop[3]>=100000)throw new Error('画像のトリミング範囲が小さすぎます。');
+    let src=child(fill,'srcRect');
+    if(!src){
+      src=doc.createElementNS(stretch.namespaceURI,stretch.prefix?stretch.prefix+':srcRect':'srcRect');
+      fill.insertBefore(src,stretch);
+    }
+    ['l','t','r','b'].forEach((k,i)=>src.setAttribute(k,String(crop[i])));
+    const off=child(xfrm,'off'),ext=child(xfrm,'ext');
+    off.setAttribute('x','0');off.setAttribute('y','0');
+    ext.setAttribute('cx',String(Math.round(w*12700)));ext.setAttribute('cy',String(Math.round(h*12700)));
+    return {order:r.order,cover:true,picture:true,crop,box:{left:0,top:0,width:w,height:h}};
+  }
   async function transform(base64,targets,operation){
-    if(operation.kind!=='round'||!Number.isFinite(operation.value)||operation.value<0)throw new Error('指定値が不正です。');
+    if(operation.kind!=='cover'&&(operation.kind!=='round'||!Number.isFinite(operation.value)||operation.value<0))throw new Error('指定値が不正です。');
     const zip=await JSZip.loadAsync(base64,{base64:true}),paths=Object.keys(zip.files).filter(p=>/^ppt\/slides\/slide\d+\.xml$/.test(p));
     if(paths.length!==1)throw new Error('1スライドずつ処理してください。');
     const doc=parse(await zip.file(paths[0]).async('string')),list=records(doc),checks=[];let skipped=0;
     const seen=new Set();
     for(const target of targets){
       const r=match(list,target);if(seen.has(r.order))continue;seen.add(r.order);
+      if(operation.kind==='cover'){
+        checks.push(coverImage(doc,r,operation));continue;
+      }
       const node=r.node,body=child(node,'txBody'),props=child(node,'spPr');
       const picture=target.type==='Image';
       let geom=child(props,'prstGeom');
@@ -108,6 +137,7 @@
           throw new Error('挿入後の画像の位置・寸法またはトリミングが一致しません。');
         }
       }
+      if(check.cover)continue;
       const text=descendants(child(node,'txBody')||node,'t').map(n=>n.textContent).join('');
       if(text!==check.text)throw new Error('挿入後の文字が一致しません。');
       {
@@ -116,17 +146,24 @@
       }
     }
   }
-  async function apply(operation,{replace=false,status=()=>{}}={}){
-    if(operation.kind!=='round')throw new Error('この操作は対応していません。');
+  async function apply(operation,{replace=false,status=()=>{},confirmReplace,confirmCopy}={}){
+    if(!['round','cover'].includes(operation.kind))throw new Error('この操作は対応していません。');
     if(!Office.context.requirements.isSetSupported('PowerPointApi','1.8'))throw new Error('PowerPointApi 1.8以上が必要です。');
     return PowerPoint.run(async context=>{
       const selected=context.presentation.getSelectedShapes();selected.load('items/id,items/name,items/type,items/left,items/top,items/width,items/height,items/zOrderPosition');await context.sync();
+      if(operation.kind==='cover'){
+        if(replace||selected.items.length!==1||selected.items[0].type!=='Image')throw new Error('スライドに埋め込まれた画像を1点だけ選択してください。');
+        const page=context.presentation.pageSetup;page.load('slideWidth,slideHeight');await context.sync();
+        operation={kind:'cover',width:page.slideWidth,height:page.slideHeight};
+        if(confirmCopy&&!await confirmCopy())return {cancelled:true};
+      }
       const targets=selected.items.filter(s=>s.type==='GeometricShape'||s.type==='Image');
       if(!targets.length)throw new Error('画像または四角形を選択してください。');
       const owners=targets.map(shape=>({shape,slide:shape.getParentSlide()}));owners.forEach(o=>o.slide.load('id'));await context.sync();
       const groups=new Map();for(const o of owners){if(!groups.has(o.slide.id))groups.set(o.slide.id,{slide:o.slide,targets:[]});
         const meta={};for(const key of ['id','name','type','left','top','width','height','zOrderPosition'])meta[key]=o.shape[key];groups.get(o.slide.id).targets.push(meta);
       }
+      if(replace&&confirmReplace&&!await confirmReplace())return {cancelled:true};
       const prepared=[];let completed=0;
       // Preflight all target slides before any insertion or deletion.
       for(const group of groups.values()){
@@ -137,6 +174,7 @@
       try{for(const group of prepared){
         const slides=context.presentation.slides;slides.load('items/id');await context.sync();const before=new Set(slides.items.map(s=>s.id));
         context.presentation.insertSlidesFromBase64(group.base64,{targetSlideId:group.slide.id,formatting:'KeepSourceFormatting'});await context.sync();
+        group.base64=null;
         slides.load('items/id');await context.sync();const added=slides.items.filter(s=>!before.has(s.id));
         if(added.length!==1)throw new Error('挿入結果を特定できません。元スライドは削除していません。追加されたスライドを確認してください。');
         try{const exported=added[0].exportAsBase64();await context.sync();await verify(exported.value,group.checks);}catch(e){throw new Error(`${e.message} 元スライドは残しています。追加コピーを確認してください。`);}

@@ -23,7 +23,7 @@
       }
       controls();
     }
-    function reset(){hits=[];font='';index=-1;render();$('audit-position').textContent='';}
+    function reset(){$('audit-excluded').textContent='';hits=[];font='';index=-1;render();$('audit-position').textContent='';}
     async function scan(){
       reset();scanning=true;cancelled=false;controls(false);
       try{
@@ -45,6 +45,25 @@
             status(`フォントを確認中：スライド ${i+1}/${slides.items.length}`);
             slide.shapes.load('items/id,items/type');await context.sync();
             const objects=[];
+            async function readCells(){
+              if(cancelled)throw new Error('チェックを中止しました。');
+              await context.sync();
+              const valid=cells.filter(o=>!o.cell.isNullObject&&o.cell.text.trim());
+              valid.forEach(o=>o.cell.font.load('name'));
+              if(valid.length)await context.sync();
+              const mixedCells=valid.filter(o=>!o.cell.font.name);
+              mixedCells.forEach(o=>o.cell.load('textRuns'));
+              if(mixedCells.length)await context.sync();
+              for(const o of valid){
+                if(o.cell.font.name)record(o.meta,o.cell.font.name,0,o.cell.text.length,o.cell.text);
+                else{let start=0;for(const run of o.cell.textRuns){
+                  const text=run.text||'';record(o.meta,run.font?.name,start,text.length,text);
+                  if(!run.font?.name&&text.trim())excluded.add('未取得の表内文字');
+                  start+=text.length;
+                }}
+              }
+              cells.length=0;
+            }
             for(let shapeOrder=0;shapeOrder<slide.shapes.items.length;shapeOrder++){
               const shape=slide.shapes.items[shapeOrder];
               const meta={slideId:slide.id,slideNumber:i+1,shapeId:shape.id,shapeOrder};
@@ -60,6 +79,7 @@
             for(const o of objects){
               if(o.table){for(let row=0;row<o.table.rowCount;row++)for(let col=0;col<o.table.columnCount;col++){
                 const cell=o.table.getCellOrNullObject(row,col);cell.load('text');cells.push({meta:{...o.meta,row,col},cell});
+                if(cells.length===128)await readCells();
               }}else if(!o.frame.isNullObject&&o.frame.hasText){const range=o.frame.textRange;range.load('text');range.font.load('name');ranges.push({meta:o.meta,range});}
             }
             await context.sync();const mixed=[];
@@ -77,24 +97,25 @@
                 batch.forEach(p=>p.range.font.load('name'));await context.sync();
                 for(const p of batch){
                   if(p.range.font.name)parts.push({...p,font:p.range.font.name});
-                  else if(p.length>1){const n=Math.floor(p.length/2);queue.push({start:p.start,length:n},{start:p.start+n,length:p.length-n});}
+                  else if(p.length>1){
+                    let n=Math.floor(p.length/2);
+                    const c=o.range.text.charCodeAt(p.start+n);
+                    if(c>=0xdc00&&c<=0xdfff)n+=n+1<p.length?1:-1;
+                    if(!n){excluded.add('未取得の文字');continue;}
+                    queue.push({start:p.start,length:n},{start:p.start+n,length:p.length-n});
+                  }
                   else excluded.add('未取得の文字');
                 }
               }
               for(const p of parts.sort((a,b)=>a.start-b.start))record(o.meta,p.font,p.start,p.length,o.range.text.slice(p.start,p.start+p.length));
             }
-            const valid=cells.filter(o=>!o.cell.isNullObject&&o.cell.text.trim());
-            valid.forEach(o=>{o.cell.font.load('name');o.cell.load('textRuns');});if(valid.length)await context.sync();
-            for(const o of valid){
-              if(o.cell.font.name)record(o.meta,o.cell.font.name,0,o.cell.text.length,o.cell.text);
-              else{let start=0;for(const run of o.cell.textRuns){const text=run.text||'';record(o.meta,run.font?.name,start,text.length,text);if(!run.font?.name&&text.trim())excluded.add('未取得の表内文字');start+=text.length;}}
-            }
+            if(cells.length)await readCells();
           }
           return {hits:result.sort((a,b)=>a.slideNumber-b.slideNumber||a.shapeOrder-b.shapeOrder||(a.row??-1)-(b.row??-1)||(a.col??-1)-(b.col??-1)||a.start-b.start),excluded:[...excluded]};
         });
         if(cancelled)throw new Error('チェックを中止しました。');
         hits=result.hits;render();
-        $('audit-position').textContent=result.excluded.length?`対象外：${result.excluded.join('・')}`:'';
+        $('audit-excluded').textContent=result.excluded.length?`対象外：${result.excluded.join('・')}`:'';
         status(hits.length?`${new Set(hits.map(h=>h.font.toLowerCase())).size}種類のフォントを検出。`:'対象の文字がありません。',result.excluded.length?'warning':'success');
       }finally{scanning=false;controls(false);}
     }
