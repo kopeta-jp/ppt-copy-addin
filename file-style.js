@@ -595,16 +595,22 @@
         skipped=Math.max(0,shapes.length-(ranges.coveredCount??ranges.length));
         tableCellCount=ranges.tableCellCount||0;
       }else{
-        const objects=target==='fill'
+        const clear=kind==='colors'&&value===null;
+        const objects=target==='fill'||clear
           ? (await selectedLeaves(context,shapes))
-            .filter(({shape,inGroup})=>!inGroup||shape.type!=='TextBox').map(({shape})=>shape)
+            .filter(({shape,inGroup})=>target!=='fill'||!inGroup||shape.type!=='TextBox').map(({shape})=>shape)
           : shapes;
-        if(target==='line'){
+        if(target==='line'&&!clear){
           shapes.filter(supportsLine).forEach(s=>s.lineFormat.load('visible,weight,transparency'));
           await context.sync();
         }
         for(const shape of objects){if(!(target==='fill'?supportsFill(shape):supportsLine(shape))){skipped++;continue;}
-          if(target==='fill')shape.fill.setSolidColor(value);else {
+          if(target==='fill'){
+            if(clear)shape.fill.clear();
+            else shape.fill.setSolidColor(value);
+          }else if(clear){
+            shape.lineFormat.visible=false;
+          }else {
             const line=shape.lineFormat;
             const newLine=line.visible!==true;
             if(newLine||!Number.isFinite(line.weight)||line.weight<=0)line.weight=1;
@@ -993,6 +999,8 @@
     $('dimension-form').addEventListener('submit',e=>{e.preventDefault();action(()=>register('dimensions',$('dimension-value').value,''));});
     $('scale-form').addEventListener('submit',e=>{e.preventDefault();action(()=>scaleSelection($('scale-percent').value));});
     $('capture-color').addEventListener('click',()=>action(()=>capture('colors')));
+    $('clear-fill').addEventListener('click',()=>action(()=>applyStyle('colors',null,'fill')));
+    $('clear-line').addEventListener('click',()=>action(()=>applyStyle('colors',null,'line')));
     $('capture-font').addEventListener('click',()=>action(()=>capture('fonts')));
     $('capture-size').addEventListener('click',()=>action(()=>capture('sizes')));
     $('reload').addEventListener('click',()=>action(async()=>{await refresh();status('このファイルの登録情報を読み込みました。','success');}));

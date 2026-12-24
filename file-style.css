@@ -56,6 +56,9 @@ label {font-size:12px}
 .drawer {background:var(--soft);padding:12px;border-radius:9px;margin:0 0 18px}
 .drawer label,details label {display:block;margin-bottom:7px}
 #color-form .row {margin-top:10px}
+.clear-color {margin-bottom:12px}
+.clear-color button {font-size:12px;min-height:33px;padding:6px 4px;border-color:#d5deeb}
+.clear-color svg {color:var(--dim);width:16px;height:16px}
 .list {display:grid;gap:8px;grid-template-columns:minmax(0,1fr)}
 .hint,.list .hint {font-size:12px;color:var(--dim);line-height:1.65}
 .list .hint {grid-column:1/-1;font-weight:400}
