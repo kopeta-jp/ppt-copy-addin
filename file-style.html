@@ -110,29 +110,6 @@
         </fieldset>
       </section>
       <section>
-        <div class="heading">
-          <h2>パスのオフセット</h2>
-          <button id="save-offset" type="button" class="link" title="入力した距離を登録" disabled>距離を登録</button>
-        </div>
-        <form id="offset-form" class="row">
-          <input id="path-color" type="color" value="#2155CD" aria-label="オフセットの色" title="オフセットの色" list="path-palette" disabled>
-          <datalist id="path-palette"></datalist>
-          <input type="number" id="offset-mm" step="any" min="-100" max="100" value="0.5" aria-label="オフセット距離（mm）" required disabled>
-          <span>mm</span><button type="submit" class="primary" disabled>適用</button>
-        </form>
-        <div id="offsets" class="list"></div>
-        <p class="hint path-note">＋は外側、−は内側</p>
-      </section>
-      <section>
-        <div class="heading"><h2>パスのアウトライン</h2></div>
-        <button id="path-outline" type="button" class="full" disabled>
-          <svg viewBox="0 0 22 22" aria-hidden="true"><path d="M2 19 9 3h4l7 16h-4l-1.6-4H7.6L6 19ZM9 12h4l-2-5Z"/></svg>文字・線をアウトライン化
-        </button>
-        <label class="row path-keep"><input id="path-hide" type="checkbox" disabled>元の文字・線を非表示</label>
-        <p class="hint path-note">文字は輪郭をSVGで追加</p>
-        <a id="path-download" class="download-link" hidden>SVGを保存</a>
-      </section>
-      <section>
         <div class="heading"><h2>スケール</h2><span class="hint" id="anchor-name">基準点　左上</span></div>
         <div class="scale-grid">
           <div class="anchors" role="group" aria-label="拡大縮小の基準点">
@@ -154,6 +131,29 @@
             <div class="row actions presets"><button data-factor="75" disabled>75%</button><button data-factor="125" disabled>125%</button><button data-factor="150" disabled>150%</button></div>
           </div>
         </div>
+      </section>
+      <section>
+        <div class="heading">
+          <h2>パスのオフセット</h2>
+          <button id="save-offset" type="button" class="link" title="入力した距離を登録" disabled>距離を登録</button>
+        </div>
+        <form id="offset-form" class="row">
+          <input id="path-color" type="color" value="#2155CD" aria-label="オフセットの色" title="オフセットの色" list="path-palette" disabled>
+          <datalist id="path-palette"></datalist>
+          <input type="number" id="offset-mm" step="any" min="-100" max="100" value="0.5" aria-label="オフセット距離（mm）" required disabled>
+          <span>mm</span><button type="submit" class="primary" disabled>適用</button>
+        </form>
+        <div id="offsets" class="list"></div>
+        <p class="hint path-note">＋は外側、−は内側</p>
+      </section>
+      <section>
+        <div class="heading"><h2>パスのアウトライン</h2></div>
+        <button id="path-outline" type="button" class="full" disabled>
+          <svg viewBox="0 0 22 22" aria-hidden="true"><path d="M2 19 9 3h4l7 16h-4l-1.6-4H7.6L6 19ZM9 12h4l-2-5Z"/></svg>文字・線をアウトライン化
+        </button>
+        <label class="row path-keep"><input id="path-hide" type="checkbox" disabled>元の文字・線を非表示</label>
+        <p class="hint path-note">文字は輪郭をSVGで追加</p>
+        <a id="path-download" class="download-link" hidden>SVGを保存</a>
       </section>
       <section>
         <div class="heading"><h2>FIT TO SLIDE</h2></div>
@@ -274,7 +274,7 @@
           <label for="import-json">設定テキスト</label><textarea id="import-json" rows="6" spellcheck="false" placeholder="設定テキストを貼り付け"></textarea><button id="import-text" class="primary full" disabled>読み込む</button>
         </details>
       </section>
-      <footer>Style Kit · 2.5.2</footer>
+      <footer>Style Kit · 2.5.3</footer>
     </div>
   </div>
   <div id="feedback">
