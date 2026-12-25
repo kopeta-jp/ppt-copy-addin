@@ -1,4 +1,4 @@
-// Style Kit 2.5.0. Read the selected objects, then add one independent object per result.
+// Style Kit 2.5.1. Read the selected objects, then add one independent object per result.
 (function(root){
   'use strict';
   const PT=72/25.4,MAX_PIXELS=4000000,MAX_SIDE=4096,MAX_SVG=900000;
@@ -226,17 +226,39 @@
   const keys=['id','name','type','left','top','width','height','rotation','zOrderPosition'];
   const props=keys.map(k=>'items/'+k).join(',');
   const fingerprint=s=>Object.fromEntries(keys.map(k=>[k,s[k]]));
-  async function prepare({mode,mm,color,readGeometry,status}){
+  // PowerPoint may expose both an object selection and its entire text, or only
+  // a range during text editing. Always resolve and then recheck the same shape IDs.
+  async function pathSelection(context,full){
+    const p=context.presentation,slides=p.getSelectedSlides(),selected=p.getSelectedShapes();
+    const range=p.getSelectedTextRangeOrNullObject();
+    range.load('text,start');slides.load('items/id');selected.load(full?props:'items/id');
+    await context.sync();
+    if(slides.items.length!==1)fail('スライドを1枚だけ選択してください。');
+    const items=selected.items.slice();
+    let selection=null;
+    if(!range.isNullObject&&items.length<=1){
+      // In caret-only mode the host may return an empty range with a valid parent.
+      if(!items.length){
+        const parent=range.getParentTextFrame().getParentShape();
+        parent.load(full?keys.join(','):'id');await context.sync();
+        items.push(parent);
+      }
+      selection={text:range.text||'',start:range.start};
+    }
+    return {slide:slides.items[0],items,selection};
+  }
+  function normalizeText(value){
+    // CR, LF and manual line breaks vary by host. Exclude only the terminal paragraph mark.
+    return value.replace(/\r\n?|\v/g,'\n').replace(/\n$/,'');
+  }
+  function isPartial(range,whole){
+    return !!range?.text&&(range.start>0||normalizeText(range.text)!==normalizeText(whole));
+  }
+  async function prepare({mode,mm,color,readGeometry,status,confirmWhole}){
     const offset=mode==='offset'?mm*PT:0;
     if(mode==='offset'&&(!root.FileStyleCore.offset(mm)||!hex(color)))fail('距離と色を確認してください。');
     return PowerPoint.run(async context=>{
-      const p=context.presentation,slides=p.getSelectedSlides(),selected=p.getSelectedShapes();
-      const range=p.getSelectedTextRangeOrNullObject();
-      range.load('text');slides.load('items/id');selected.load(props);
-      await context.sync();
-      if(slides.items.length!==1)fail('スライドを1枚だけ選択してください。');
-      if(!range.isNullObject&&range.text.length)fail('文字の一部分には適用できません。テキストボックスの外枠を選択してください。');
-      const items=selected.items;
+      const {slide,items,selection}=await pathSelection(context,true);
       if(!items.length)fail('テキストボックスまたは図形を選択してください。');
       if(items.length>40)fail('一度に40個まで選択してください。');
       const textItems=[],objects=[],frames=new Map(),plans=[];
@@ -261,6 +283,9 @@
       }
       if(textItems.length>10)fail('文字は一度に10個まで選択してください。');
       if(textItems.length)await context.sync();
+      if(textItems.length===1&&isPartial(selection,textItems[0].text.text)){
+        if(!await confirmWhole())return {cancelled:true};
+      }
       if(objects.length){
         const geometry=await readGeometry(context,objects);
         for(const s of objects){
@@ -283,7 +308,7 @@
       if(!plans.length)fail(offset?'透明なテキストボックス、四角形、角丸四角形、正円を選択してください。':'文字、矢印のない直線、四角形または正円の実線を選択してください。');
       // Work from front to back so the intended insertion point remains next to each source.
       plans.sort((a,b)=>b.source.zOrderPosition-a.source.zOrderPosition);
-      return {id:slides.items[0].id,selected:items.map(s=>s.id),plans,skipped:items.length-plans.length};
+      return {id:slide.id,selection,selected:items.map(s=>s.id),plans,skipped:items.length-plans.length};
     });
   }
   function loadSource(shape,plan){
@@ -297,11 +322,20 @@
     if(plan.text&&range.text!==plan.originalText)fail('処理中に文字が変わったため停止しました。元の文字は残しています。');
   }
   async function active(context,batch,first){
-    const presentation=context.presentation,slides=presentation.getSelectedSlides(),selection=presentation.getSelectedShapes();
-    slides.load('items/id');selection.load('items/id');await context.sync();
+    if(first){
+      const {slide,items,selection}=await pathSelection(context,false);
+      if(slide.id!==batch.id)fail('スライドが切り替わったため停止しました。');
+      if(items.length!==batch.selected.length||items.some(s=>!batch.selected.includes(s.id)))
+        fail('選択が変わったため停止しました。');
+      const plan=batch.plans[0];
+      if(plan.text&&isPartial(selection,plan.originalText)&&
+        (selection.start!==batch.selection?.start||selection.text!==batch.selection?.text))
+        fail('選択した文字が変わったため停止しました。');
+      return slide;
+    }
+    const slides=context.presentation.getSelectedSlides();
+    slides.load('items/id');await context.sync();
     if(slides.items.length!==1||slides.items[0].id!==batch.id)fail('スライドが切り替わったため停止しました。');
-    if(first&&(selection.items.length!==batch.selected.length||selection.items.some(s=>!batch.selected.includes(s.id))))
-      fail('選択が変わったため停止しました。');
     return slides.items[0];
   }
   let downloadUrl=null;
@@ -416,6 +450,7 @@
     if(!Office.context.requirements.isSetSupported('PowerPointApi','1.10'))fail('パスの操作にはPowerPointApi 1.10以上が必要です。');
     offerDownload(download,null);
     const batch=await prepare(options),ids=[];
+    if(batch.cancelled)return batch;
     const behind=mode==='offset'&&options.mm>0;
     const svg=batch.plans.filter(p=>p.svg).length;
     try{

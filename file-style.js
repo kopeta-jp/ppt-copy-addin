@@ -68,11 +68,12 @@
     if(open)fields.querySelector('input:not([type=color])')?.focus();
     else button.focus({preventScroll:true});
   }
-  function confirmAction(title,detail,verb){
+  function confirmAction(title,detail,verb,primary=false){
     return new Promise(resolve=>{
       const dialog=$('confirmation');
       $('question').textContent=title;$('detail').textContent=detail;
       $('proceed').textContent=verb;
+      $('proceed').className=primary?'primary':'danger';
       if(!dialog.showModal){resolve(false);status('確認画面を開けないため、中止しました。','warning');return;}
       dialog.returnValue='';
       dialog.addEventListener('close',()=>resolve(dialog.returnValue==='yes'),{once:true});
@@ -856,8 +857,13 @@
       if(mm===null)throw new Error('距離は±0.01〜100 mmで指定してください。');
       $('offset-mm').value=String(mm);
     }
+    const hide=mode==='outline'&&$('path-hide').checked;
     const result=await window.FileStylePaths.run({mode,mm,readGeometry,color:$('path-color').value,
-      hide:mode==='outline'&&$('path-hide').checked,status,download:$('path-download')});
+      hide,status,download:$('path-download'),
+      confirmWhole:()=>confirmAction('すべての文字に適用しますか？',
+        'このテキストボックス全体に'+(mode==='offset'?'オフセットを適用します。':'アウトラインを追加します。')+
+        (hide?'元の文字は非表示になります。':''),'全体に適用',true)});
+    if(result.cancelled){status('');return;}
     const notes=[result.svg?'SVG '+result.svg+'件。':'',result.skipped?'対象外 '+result.skipped+'件。':''].filter(Boolean);
     status(result.count+'件を追加。'+notes.join(' '),result.skipped?'warning':'success');
   }
