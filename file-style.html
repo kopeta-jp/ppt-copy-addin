@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Style Kit</title>
-  <link rel="stylesheet" href="file-style.css?v=2.5.0">
+  <link rel="stylesheet" href="file-style.css?v=2.6.0">
   <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
   <script defer src="file-style-core.js?v=2.5.0"></script>
   <script defer src="file-style-audit.js?v=2.4.0"></script>
@@ -12,15 +12,18 @@
   <script defer src="file-style-jszip.min.js?v=1.16.0"></script>
   <script defer src="file-style-xml.js?v=2.4.0"></script>
   <script defer src="file-style-paths.js?v=2.5.2"></script>
-  <script defer src="file-style.js?v=2.5.2"></script>
+  <script defer src="file-style.js?v=2.6.0"></script>
 </head>
 <body>
 <main>
   <header>
     <div class="bar">
       <span class="mark" aria-hidden="true">Aa</span><h1>Style Kit</h1>
-      <button id="slide-copy" title="スライドを画像コピー（横2560px）" disabled>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h1"/></svg>画像コピー
+      <button id="selection-copy" title="選択した文字・図形・画像を1枚のPNGとしてコピー" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="6.5" width="15" height="15" rx="2"/><circle cx="11" cy="11" r="1.4"/><path d="m7 19 4-4 2.5 2.5 4-5 4 4M17 3H5a2 2 0 0 0-2 2v12"/></svg>図としてコピー
+      </button>
+      <button id="slide-copy" title="スライド全体を画像コピー（横2560px）" aria-label="スライド全体を画像コピー" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="7" width="16.5" height="12.5" rx="1.7"/><path d="M18 4H3.8A1.8 1.8 0 0 0 2 5.8V16M9 11h8M9 14.5h5"/></svg><span>スライド全体</span>
       </button>
       <button id="settings" aria-label="設定と登録内容の管理" aria-pressed="false" aria-controls="settings-panel" title="設定・並べ替え・削除" disabled>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h8m4 0h6M3 17h3m4 0h11"/><circle cx="13" cy="7" r="2.4"/><circle cx="8" cy="17" r="2.4"/></svg>
@@ -35,8 +38,9 @@
 
   <div id="workspace">
     <aside id="slide-fallback" hidden>
-      <div class="heading"><h2>スライドを画像コピー</h2><button id="slide-close" class="link">閉じる</button></div>
+      <div class="heading"><h2 id="copy-title">スライドを画像コピー</h2><button id="slide-close" class="link">閉じる</button></div>
       <img id="slide-preview" alt="選択スライドのPNG">
+      <button id="selection-insert" class="full primary" hidden disabled>このスライドに挿入</button>
       <div class="row actions"><button id="slide-retry" disabled>再コピー</button><a id="slide-download" class="download-link">PNG保存</a></div>
     </aside>
 
@@ -274,7 +278,7 @@
           <label for="import-json">設定テキスト</label><textarea id="import-json" rows="6" spellcheck="false" placeholder="設定テキストを貼り付け"></textarea><button id="import-text" class="primary full" disabled>読み込む</button>
         </details>
       </section>
-      <footer>Style Kit · 2.5.3</footer>
+      <footer>Style Kit · 2.6.0</footer>
     </div>
   </div>
   <div id="feedback">

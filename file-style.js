@@ -10,7 +10,7 @@
     return;
   }
   let review=null;
-  let palette=C.clean(null), ready=false, busy=false, exportUrl=null, slideBlob=null, slideUrl=null, audit=null;
+  let palette=C.clean(null), ready=false, busy=false, exportUrl=null, slideUrl=null, audit=null;
   const $=id=>document.getElementById(id);
   let panel='style-panel',lastPanel=panel,statusTimer,needsRefresh=false;
   const scrollPositions=new Map();
@@ -30,7 +30,7 @@
     document.querySelectorAll('button:not(dialog button):not(#dismiss-status),input:not([readonly]),select').forEach(b=>{
       b.disabled=locked||b.hasAttribute('data-boundary');
     });
-    $('slide-retry').disabled=locked||!slideBlob;
+    $('slide-retry').disabled=locked||!pendingPicture;
     if(audit)audit.controls(!locked);
     if(review)review.controls(!locked);
   }
@@ -104,7 +104,10 @@
     document.querySelectorAll('[data-key]').forEach(button=>button.addEventListener('click',()=>action(()=>applyKey(button.getAttribute('data-key')))));
     bindLibrary();
     $('manage-kind').addEventListener('change',renderManager);
-    $('slide-close').addEventListener('click',()=>{clearSlide();status('');$('slide-copy').focus();});
+    $('slide-close').addEventListener('click',()=>{
+      const trigger=pendingPicture?.selection?'selection-copy':'slide-copy';
+      clearSlide();status('');$(trigger).focus();
+    });
     document.querySelectorAll('.expand').forEach(button=>{
       const fields=$(button.getAttribute('aria-controls'));
       button.addEventListener('click',()=>toggleDrawer(button,fields.hidden));
@@ -972,43 +975,264 @@
     });
     status(`${result.count}件を${inside?'スライド内に収めました':'スライド全面に合わせました'}。${result.skipped?` 対象外：${result.skipped}件。`:''}`,'success');
   }
-  function writeSlide(blobPromise){
-    if(typeof navigator==='undefined'||!navigator.clipboard||typeof navigator.clipboard.write!=='function'||typeof ClipboardItem==='undefined')throw new Error('画像コピー非対応');
-    return navigator.clipboard.write([new ClipboardItem({'image/png':blobPromise})]);
+  // Read-only picture export. Never use a slide crop: it might include other objects.
+  const copyProps=['id','width','height','left','top','rotation','zOrderPosition'];
+  const copyLimit=(w,h)=>Math.min(6,4096/Math.max(w,h),Math.sqrt(8000000/(w*h)));
+  function pictureCanvas(w,h){
+    const canvas=document.createElement('canvas');
+    canvas.width=Math.max(1,Math.round(w));canvas.height=Math.max(1,Math.round(h));
+    const ctx=canvas.getContext('2d');
+    if(!ctx)throw new Error('画像を生成できません。選択範囲を小さくしてください。');
+    return ctx;
   }
+  async function canvasPng(ctx){
+    const canvas=ctx.canvas;
+    try{
+      return await new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):
+        reject(new Error('PNGを作成できません。選択範囲を小さくしてください。')),'image/png'));
+    }finally{canvas.width=canvas.height=1;}
+  }
+  function pngBlob(value){
+    if(!value)throw new Error('画像を生成できませんでした。');
+    const base64=value.replace(/^data:image\/png;base64,/i,'').replace(/\s/g,'');
+    let binary;
+    try{binary=atob(base64);}catch(_){throw new Error('PNG画像を読み取れません。');}
+    const bytes=new Uint8Array(binary.length);
+    for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);
+    if([137,80,78,71,13,10,26,10].some((v,i)=>bytes[i]!==v))throw new Error('PNG画像を生成できませんでした。');
+    return new Blob([bytes],{type:'image/png'});
+  }
+  function shapeBounds(s){
+    if(![s.width,s.height,s.left,s.top,s.rotation,s.zOrderPosition].every(Number.isFinite)||s.width<0||s.height<0)
+      throw new Error('選択したオブジェクトの位置を確認できません。');
+    const a=s.rotation*Math.PI/180,c=Math.abs(Math.cos(a)),t=Math.abs(Math.sin(a));
+    const width=Math.max(1,s.width*c+s.height*t),height=Math.max(1,s.width*t+s.height*c);
+    return {s,width,height,left:s.left+(s.width-width)/2,top:s.top+(s.height-height)/2};
+  }
+  async function nativePicture(context,box,scale){
+    const {s,width,height}=box;
+    if(typeof s.getImageAsBase64!=='function')throw new Error('このオブジェクトを図にできません。');
+    const options=width>=height?{width:Math.max(1,Math.round(width*scale))}:{height:Math.max(1,Math.round(height*scale))};
+    let result;
+    try{
+      result=s.getImageAsBase64(options);
+      await context.sync();
+    }catch(_){throw new Error('選択したオブジェクトを画像にできません。選択を確認してください。');}
+    return pngBlob(result.value);
+  }
+  async function drawPicture(ctx,blob,box,x,y,scale){
+    const url=URL.createObjectURL(blob),image=new Image();
+    try{
+      await new Promise((ok,fail)=>{
+        image.onload=ok;
+        image.onerror=()=>fail(new Error('選択した画像を読み取れません。'));
+        image.src=url;
+      });
+      const w=image.naturalWidth,h=image.naturalHeight;
+      // Keep one scale factor for both axes, also for PNGs with extra margins.
+      const k=scale*Math.min(box.width/w,box.height/h);
+      const dw=w*k,dh=h*k;
+      ctx.drawImage(image,(box.left-x+box.width/2)*scale-dw/2,(box.top-y+box.height/2)*scale-dh/2,dw,dh);
+    }finally{image.removeAttribute('src');URL.revokeObjectURL(url);}
+  }
+  async function renderObjects(context,items){
+    const boxes=items.map(shapeBounds).sort((a,b)=>a.s.zOrderPosition-b.s.zOrderPosition);
+    const x=Math.min(...boxes.map(b=>b.left)),y=Math.min(...boxes.map(b=>b.top));
+    const width=Math.max(...boxes.map(b=>b.left+b.width))-x;
+    const height=Math.max(...boxes.map(b=>b.top+b.height))-y;
+    const scale=copyLimit(width,height);
+    if(boxes.length===1){
+      const blob=await nativePicture(context,boxes[0],scale);
+      return {blob,width,height};
+    }
+    const ctx=pictureCanvas(width*scale,height*scale);
+    try{
+      for(const [i,box] of boxes.entries()){
+        status('図を作成中… '+(i+1)+' / '+boxes.length);
+        const png=await nativePicture(context,box,scale);
+        await drawPicture(ctx,png,box,x,y,scale);
+      }
+      return {blob:await canvasPng(ctx),width,height};
+    }finally{ctx.canvas.width=ctx.canvas.height=1;}
+  }
+
+  // PowerPoint renders entire shapes. For a strict substring, paint only the
+  // selected characters, without inserting a temporary text box or editing the source.
+  async function selectedRuns(context,range,text){
+    const keys=['name','size','bold','italic','color','underline','strikethrough'];
+    const parts=[{range,text,start:0}];
+    const runs=[];
+    while(parts.length){
+      const batch=parts.splice(0,128);
+      for(const part of batch)part.range.font.load(keys.join(','));
+      await context.sync();
+      for(const part of batch){
+        const f=part.range.font;
+        if(keys.some(k=>f[k]===null)&&part.text.length>1){
+          const chars=Array.from(part.text);
+          if(chars.length>1){
+            const n=chars.slice(0,Math.floor(chars.length/2)).join('').length;
+            for(const [start,chunk] of [[part.start,part.text.slice(0,n)],[part.start+n,part.text.slice(n)]]){
+              parts.push({range:range.getSubstring(start,chunk.length),start,text:chunk});
+            }
+            continue;
+          }
+        }
+        if(!f.name||!(f.size>0)||!C.color(f.color))
+          throw new Error('一部の文字の書式を取得できません。テキストボックスの外枠を選択してください。');
+        const font=(f.italic?'italic ':'')+(f.bold?'bold ':'')+f.size+'px "'+
+          f.name.replace(/["\\\r\n]/g,'')+'", sans-serif';
+        runs.push({start:part.start,text:part.text,font,pt:f.size,color:C.color(f.color),
+          underline:f.underline&&f.underline!=='None',strike:f.strikethrough});
+      }
+    }
+    return runs.sort((a,b)=>a.start-b.start);
+  }
+  async function renderTextPart(context,range,text){
+    if(!text.trim())throw new Error('表示する文字を選択してください。');
+    const runs=await selectedRuns(context,range,text);
+    const measure=pictureCanvas(1,1);
+    const newLine=()=>({parts:[],width:0,ascent:0,descent:0});
+    const lines=[newLine()];
+    for(const run of runs){
+      measure.font=run.font;
+      for(const str of run.text.split(/(\r\n|[\r\n\v\u2028\u2029])/)){
+        if(!str)continue;
+        const line=lines[lines.length-1];
+        if(/^[\r\n\v\u2028\u2029]/.test(str)){
+          if(!line.parts.length)line.ascent=run.pt*1.15;
+          lines.push(newLine());continue;
+        }
+        const m=measure.measureText(str);
+        line.parts.push({run,str,x:line.width,width:m.width});
+        line.width+=m.width;
+        line.ascent=Math.max(line.ascent,run.pt*.95,m.actualBoundingBoxAscent||0);
+        line.descent=Math.max(line.descent,run.pt*.25,m.actualBoundingBoxDescent||0);
+      }
+    }
+    const pad=runs.reduce((m,r)=>Math.max(m,r.pt),0)*.25;
+    const width=lines.reduce((m,l)=>Math.max(m,l.width),0)+2*pad;
+    const height=lines.reduce((h,l)=>h+l.ascent+l.descent,2*pad);
+    const scale=copyLimit(width,height),ctx=pictureCanvas(width*scale,height*scale);
+    ctx.scale(scale,scale);
+    let y=pad;
+    for(const line of lines){
+      y+=line.ascent;
+      for(const {run,str,x,width:w} of line.parts){
+        ctx.font=run.font;ctx.fillStyle=run.color;
+        ctx.fillText(str,pad+x,y);
+        if(run.underline)ctx.fillRect(pad+x,y+run.pt*.1,w,run.pt*.05);
+        if(run.strike)ctx.fillRect(pad+x,y-run.pt*.32,w,run.pt*.05);
+      }
+      y+=line.descent;
+    }
+    return {blob:await canvasPng(ctx),width,height,part:true};
+  }
+  async function selectionPicture(context){
+    if(!Office.context.requirements.isSetSupported('PowerPointApi','1.10'))
+      throw new Error('図としてコピーにはPowerPointApi 1.10以上が必要です。');
+    const p=context.presentation,slides=p.getSelectedSlides(),shapes=p.getSelectedShapes();
+    const range=p.getSelectedTextRangeOrNullObject();
+    slides.load('items/id');shapes.load(copyProps.map(k=>'items/'+k).join(','));
+    range.load('text,start');await context.sync();
+    if(slides.items.length!==1)throw new Error('スライドを1枚だけ選択してください。');
+    const items=shapes.items.slice();
+    if(!range.isNullObject&&items.length<=1){
+      const frame=range.getParentTextFrame(),owner=frame.getParentShape(),all=frame.textRange;
+      owner.load(copyProps.join(','));all.load('text');await context.sync();
+      if(items.length&&items[0].id!==owner.id)throw new Error('文字を選び直してください。');
+      const norm=t=>t.replace(/\r\n?|\v/g,'\n').replace(/\n$/,'');
+      const text=range.text||'';
+      if(text&&(range.start>0||norm(text)!==norm(all.text))){
+        try{return await renderTextPart(context,range,text);}
+        catch(err){
+          if(err?.code)throw new Error('選択した文字の書式を読み取れません。テキストボックスの外枠を選択してください。');
+          throw err;
+        }
+      }
+      if(!items.length)items.push(owner);
+    }
+    if(!items.length)throw new Error('文字、図形、画像のいずれかを選択してください。');
+    return renderObjects(context,items);
+  }
+  async function slidePicture(context){
+    const slides=context.presentation.getSelectedSlides();slides.load('items');await context.sync();
+    if(slides.items.length!==1)throw new Error('スライドを1枚だけ選択してください。');
+    const result=slides.items[0].getImageAsBase64({width:2560});await context.sync();
+    return {blob:pngBlob(result.value)};
+  }
+  function writePicture(png){
+    if(typeof navigator==='undefined'||!navigator.clipboard||typeof navigator.clipboard.write!=='function'||typeof ClipboardItem==='undefined')throw new Error('画像コピー非対応');
+    return navigator.clipboard.write([new ClipboardItem({'image/png':png})]);
+  }
+  let pendingPicture=null;
   function clearSlide(){
     if(slideUrl)URL.revokeObjectURL(slideUrl);
-    slideUrl=null;slideBlob=null;$('slide-fallback').hidden=true;
+    slideUrl=null;pendingPicture=null;$('slide-fallback').hidden=true;
+    $('selection-insert').hidden=true;
     $('slide-preview').removeAttribute('src');$('slide-download').removeAttribute('href');
   }
-  async function copySlide(){
+  function copiedPicture(info){
+    const message=info.selection?'図としてコピーしました。':'画像をコピーしました。';
+    status(message+'⌘Vで貼り付け。'+(info.part?' 部分選択は書式を再現して画像化しています。':''),'success');
+  }
+  async function copyPicture(selection){
     clearSlide();status('画像を生成中…');
-    const rendered=PowerPoint.run(async context=>{
-      const slides=context.presentation.getSelectedSlides();slides.load('items');await context.sync();
-      if(slides.items.length!==1)throw new Error('スライドを1枚だけ選択してください。');
-      const result=slides.items[0].getImageAsBase64({width:2560});await context.sync();
-      if(!result.value)throw new Error('画像を生成できませんでした。');
-      const base64=result.value.replace(/^data:image\/png;base64,/, '').replace(/\s/g,'');
-      const binary=atob(base64),bytes=new Uint8Array(binary.length);
-      for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);
-      if([137,80,78,71,13,10,26,10].some((v,i)=>bytes[i]!==v))throw new Error('PNG画像を生成できませんでした。');
-      return new Blob([bytes],{type:'image/png'});
-    });
-    // Invoke clipboard.write in the click turn; WebKit can accept a promised PNG.
+    const rendered=PowerPoint.run(selection?selectionPicture:slidePicture);
+    // WebKit can require write() before the first await in the button click.
+    // Consume errors even if write() rejects before it reads the supplied promise.
+    const png=rendered.then(info=>info.blob);
+    png.catch(()=>{});
     let copied;
-    try{copied=Promise.resolve(writeSlide(rendered)).then(()=>true,()=>false);}catch(_){copied=Promise.resolve(false);}
-    const blob=await rendered;
-    if(await copied){status('画像をコピーしました。⌘Vで貼り付け。','success');return;}
-    slideBlob=blob;slideUrl=URL.createObjectURL(blob);
-    $('slide-preview').src=slideUrl;$('slide-download').href=slideUrl;
-    $('slide-download').download=`slide-${Date.now()}.png`;
+    try{copied=Promise.resolve(writePicture(png)).then(()=>true,()=>false);}catch(_){copied=Promise.resolve(false);}
+    const info=await rendered;
+    info.selection=selection;
+    if(await copied){copiedPicture(info);return;}
+    pendingPicture=info;slideUrl=URL.createObjectURL(info.blob);
+    $('copy-title').textContent=selection?'選択範囲を図としてコピー':'スライドを画像コピー';
+    const preview=$('slide-preview');
+    preview.src=slideUrl;preview.alt=selection?'選択範囲のPNG':'選択スライドのPNG';
+    preview.className=selection?'selection-image':'';
+    $('slide-download').href=slideUrl;
+    $('slide-download').download=(selection?'selection-':'slide-')+Date.now()+'.png';
+    $('selection-insert').hidden=!(selection&&Office.CoercionType?.Image&&Office.context.document.setSelectedDataAsync&&Office.context.requirements.isSetSupported('ImageCoercion','1.1'));
     $('slide-fallback').hidden=false;$('workspace').scrollTop=0;
-    status('直接コピーできません。再コピー・右クリック・PNG保存をお試しください。','warning');
+    status($('selection-insert').hidden?'直接コピーできません。再コピー・右クリック・PNG保存をお試しください。':
+      '直接コピーできません。「このスライドに挿入」も使えます。','warning');
   }
   async function retrySlide(){
-    if(!slideBlob)return;
-    try{await writeSlide(Promise.resolve(slideBlob));clearSlide();status('画像をコピーしました。⌘Vで貼り付け。','success');}
-    catch(_){$('slide-fallback').hidden=false;status('画像の右クリックまたはPNG保存を利用してください。','warning');}
+    const info=pendingPicture;
+    if(!info)return;
+    try{await writePicture(Promise.resolve(info.blob));clearSlide();copiedPicture(info);}
+    catch(_){status('画像の右クリックまたはPNG保存を利用してください。','warning');}
+  }
+  async function insertPicture(){
+    // Only a separate, explicit user click can add a picture to the presentation.
+    const info=pendingPicture;
+    if(!info?.selection)return;
+    const base64=await new Promise((ok,fail)=>{
+      const reader=new FileReader();
+      reader.onload=()=>ok(reader.result.split(',')[1]);
+      reader.onerror=()=>fail(new Error('画像を読み取れません。PNG保存をお試しください。'));
+      reader.readAsDataURL(info.blob);
+    });
+    const options=await PowerPoint.run(async context=>{
+      const p=context.presentation,slides=p.getSelectedSlides(),page=p.pageSetup;
+      slides.load('items/id');page.load('slideWidth,slideHeight');
+      await context.sync();
+      if(slides.items.length!==1)throw new Error('挿入先のスライドを1枚選択してください。');
+      const w=page.slideWidth,h=page.slideHeight;
+      const k=Math.min(1,w/info.width,h/info.height);
+      const width=info.width*k,height=info.height*k;
+      if(!(width>0&&height>0))throw new Error('スライドサイズを取得できません。');
+      // Explicit coordinates and clearing the selection avoid replacing a selected placeholder.
+      slides.items[0].setSelectedShapes([]);await context.sync();
+      return {coercionType:Office.CoercionType.Image,imageLeft:Math.max(0,(w-width)/2),
+        imageTop:Math.max(0,(h-height)/2),imageWidth:width};
+    });
+    const response=await new Promise(resolve=>Office.context.document.setSelectedDataAsync(base64,options,resolve));
+    if(response.status!==Office.AsyncResultStatus.Succeeded)throw new Error('挿入できません。PNG保存をお試しください。');
+    clearSlide();status('スライド中央に図を追加しました。','success');
   }
   document.addEventListener('DOMContentLoaded',()=>{
     bindUI();
@@ -1024,7 +1248,9 @@
     $('offset-form').addEventListener('submit',e=>{e.preventDefault();action(()=>applyPaths('offset'));});
     $('path-outline').addEventListener('click',()=>action(()=>applyPaths('outline')));
     $('capture-rounding').addEventListener('click',()=>action(captureRounding));
-    $('slide-copy').addEventListener('click',()=>action(copySlide));
+    $('selection-copy').addEventListener('click',()=>action(()=>copyPicture(true)));
+    $('slide-copy').addEventListener('click',()=>action(()=>copyPicture(false)));
+    $('selection-insert').addEventListener('click',()=>action(insertPicture));
     $('slide-retry').addEventListener('click',()=>action(retrySlide));
     $('picker').addEventListener('input',()=>{$('hex').value=$('picker').value.toUpperCase();});
     $('hex').addEventListener('input',()=>{const color=C.color($('hex').value);if(color)$('picker').value=color;});
