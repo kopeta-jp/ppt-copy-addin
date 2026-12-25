@@ -1,7 +1,7 @@
 (function(){
   'use strict';
   const C=window.FileStyleCore;
-  if(!C?.textStyle){
+  if(!C?.textStyle||!C?.offset){
     document.addEventListener('DOMContentLoaded',()=>{
       const notice=document.getElementById('status');
       notice.textContent='更新ファイルが揃っていません。file-style-core.js の配置を確認してください。';
@@ -15,7 +15,7 @@
   let panel='style-panel',lastPanel=panel,statusTimer,needsRefresh=false;
   const scrollPositions=new Map();
   let keyShape=null,anchor=0;
-  const kinds=['textStyles','colors','fonts','sizes','dimensions','roundings'];
+  const kinds=['textStyles','colors','fonts','sizes','dimensions','roundings','offsets'];
   function status(message,type=''){
     clearTimeout(statusTimer);
     $('status').textContent=message;
@@ -126,7 +126,7 @@
   }
   function describeSet(data){
     return [['文字スタイル',data.textStyles],['色',data.colors],['フォント',data.fonts],
-      ['サイズ',data.sizes],['角丸',data.roundings],['寸法',data.dimensions]]
+      ['サイズ',data.sizes],['角丸',data.roundings],['オフセット',data.offsets],['寸法',data.dimensions]]
       .filter(([,items])=>items.length).map(([name,items])=>name+'\u00a0'+items.length).join('・');
   }
   function clearLibraryDownload(){
@@ -284,7 +284,7 @@
   function render(){
     for(const kind of kinds){
       const list=$(kind);list.replaceChildren();
-      if(!palette[kind].length)empty(list);
+      if(!palette[kind].length&&kind!=='offsets')empty(list);
       palette[kind].forEach(item=>{
         const entry=document.createElement('div');entry.className='entry';
         const apply=document.createElement(kind==='colors'||kind==='dimensions'?'div':'button');
@@ -312,7 +312,8 @@
             const name=document.createElement('small');name.textContent=label;text.append(name);
           }
           apply.setAttribute('aria-label',itemName(kind,item));
-        }else if(kind==='roundings')text.textContent=itemName(kind,item);
+        }else if(kind==='offsets')text.textContent=item.value+' mm';
+        else if(kind==='roundings')text.textContent=itemName(kind,item);
         else if(kind!=='fonts'){
           const value=document.createElement('small');
           value.textContent=kind==='sizes'?`${item.value} pt`:kind==='dimensions'?`${item.value} cm`:item.value;
@@ -335,10 +336,13 @@
             button.addEventListener('click',()=>action(()=>applyDimension(item.value,axis)));actions.append(button);
           }
           apply.append(actions);
-        }else apply.addEventListener('click',()=>action(()=>kind==='roundings'?applyRounding(item):applyStyle(kind,kind==='textStyles'?item:item.value)));
+        }else if(kind==='offsets')apply.addEventListener('click',()=>action(()=>applyPaths('offset',item.value)));
+        else apply.addEventListener('click',()=>action(()=>kind==='roundings'?applyRounding(item):applyStyle(kind,kind==='textStyles'?item:item.value)));
         entry.append(apply);list.append(entry);
       });
     }
+    const choices=$('path-palette');choices.replaceChildren();
+    for(const entry of palette.colors){const option=document.createElement('option');option.value=entry.value;choices.append(option);}
     if(panel==='settings-panel')renderManager();
     if(review)review.update();
     const size=C.bytes(palette);$('capacity').textContent=`登録データ：約 ${(size/1024).toFixed(1)} KB`;
@@ -376,10 +380,10 @@
     await refresh();
     const merged=C.mergeStyles(palette,incoming);
     const a=merged.added;
-    if(a.colors+a.fonts+a.sizes+a.dimensions+a.roundings+a.textStyles===0){status(a.lineSpacings?'行間機能は廃止されています。登録情報は変更していません。':'すべて登録済みでした。登録情報は変更していません。','success');return;}
+    if(a.colors+a.fonts+a.sizes+a.dimensions+a.roundings+a.offsets+a.textStyles===0){status(a.lineSpacings?'行間機能は廃止されています。登録情報は変更していません。':'すべて登録済みでした。登録情報は変更していません。','success');return;}
     await persist(merged.palette);
     const large=C.bytes(merged.palette)>=C.warning;
-    status(`追加：文字スタイル ${a.textStyles}・色 ${a.colors}・フォント ${a.fonts}・サイズ ${a.sizes}・寸法 ${a.dimensions}・角丸 ${a.roundings}。${large?'登録データが32 KBを超えています。':''} ⌘Sで保存。`,large?'warning':'success');
+    status(`追加：文字スタイル ${a.textStyles}・色 ${a.colors}・フォント ${a.fonts}・サイズ ${a.sizes}・寸法 ${a.dimensions}・角丸 ${a.roundings}・オフセット ${a.offsets}。${large?'登録データが32 KBを超えています。':''} ⌘Sで保存。`,large?'warning':'success');
   }
   async function textTargets(context,shapes){
     const selected=context.presentation.getSelectedTextRangeOrNullObject();selected.load('text');await context.sync();
@@ -767,14 +771,10 @@
     status(count?`${count}件を${percent}%にスケールしました。`:'100%：サイズは変わりません。','success');
   }
 
-  async function roundedSelection(context,selected){
-    if(!Office.context.requirements.isSetSupported('PowerPointApi','1.10'))throw new Error('角丸の操作にはPowerPointApi 1.10以上が必要です。');
-    const shapes=selected??await selection(context);
-    const geometric=shapes.filter(s=>s.type==='GeometricShape');
-    geometric.forEach(s=>s.load('id,name,width,height,left,top,rotation,zOrderPosition'));await context.sync();
-    const rounded=[],rectangles=[],geometry=new Map();
+  async function readGeometry(context,geometric){
+    const geometry=new Map();
     if(geometric.length){
-      if(typeof JSZip==='undefined')throw new Error('角丸判定用のファイルがありません。file-style-jszip.min.jsをアップしてください。');
+      if(typeof JSZip==='undefined')throw new Error('図形判定用のファイルがありません。file-style-jszip.min.jsをアップしてください。');
       // Office.js does not expose the preset geometry of an existing shape.
       // Read the exported slide XML only; never import or replace the source shapes.
       const owners=geometric.map(shape=>({shape,slide:shape.getParentSlide()}));
@@ -786,7 +786,7 @@
         const exported=group.slide.exportAsBase64();await context.sync();
         const zip=await JSZip.loadAsync(exported.value,{base64:true});
         const files=Object.keys(zip.files).filter(p=>/^ppt\/slides\/slide\d+\.xml$/.test(p));
-        if(files.length!==1)throw new Error('角丸の種類を確認できませんでした。');
+        if(files.length!==1)throw new Error('図形の種類を確認できませんでした。');
         const xml=new DOMParser().parseFromString(await zip.file(files[0]).async('string'),'application/xml');
         if(xml.getElementsByTagName('parsererror').length)throw new Error('図形情報を読み込めませんでした。');
         const tree=element(xml,'spTree');
@@ -799,7 +799,13 @@
           const box=off&&ext?{left:Number(off.getAttribute('x'))/12700,top:Number(off.getAttribute('y'))/12700,width:Number(ext.getAttribute('cx'))/12700,height:Number(ext.getAttribute('cy'))/12700}:null;
           const guide=geom&&Array.from(geom.getElementsByTagName('*')).find(n=>n.localName==='gd'&&n.getAttribute('name')==='adj');
           const formula=guide?.getAttribute('fmla'),adjustment=guide&&/^val\s+-?\d+(\.\d+)?$/.test(formula||'')?Number(formula.trim().split(/\s+/)[1])/100000:guide?NaN:16667/100000;
-          return {id:props?.getAttribute('id'),name:props?.getAttribute('name'),preset:node.localName==='sp'?geom?.getAttribute('prst'):null,box,zOrder,rawRatio:adjustment,ratio:Math.max(0,Math.min(.5,adjustment))};
+          const line=element(node,'ln');
+          const flip=axis=>/^(1|true)$/.test(transform?.getAttribute(axis));
+          const ends=['headEnd','tailEnd'].map(end=>line&&element(line,end)?.getAttribute('type'));
+          return {id:props?.getAttribute('id'),name:props?.getAttribute('name'),preset:['sp','cxnSp'].includes(node.localName)?geom?.getAttribute('prst'):null,
+            flip:flip('flipH')!==flip('flipV'),arrows:ends.some(v=>v&&v!=='none'),cap:line?.getAttribute('cap'),
+            join:line&&['round','bevel','miter'].find(kind=>element(line,kind)),inset:line?.getAttribute('algn')==='in',
+            box,zOrder,rawRatio:adjustment,ratio:Math.max(0,Math.min(.5,adjustment))};
         });
         for(const shape of group.shapes){
           let candidates=records.filter(r=>r.id===String(shape.id)&&(sameBox(r,shape)?r.name===shape.name||r.zOrder===shape.zOrderPosition:!r.box&&r.name===shape.name));
@@ -807,14 +813,21 @@
           if(candidates.length!==1)candidates=records.filter(r=>sameBox(r,shape));
           if(candidates.length>1)candidates=candidates.filter(r=>r.zOrder===shape.zOrderPosition);
           if(candidates.length!==1)throw new Error('図形情報を照合できません。グループ内の図形は解除して再試行してください。');
-          if(candidates[0].preset==='rect')rectangles.push(shape);
-          if(candidates[0].preset==='roundRect'){
-            if(!Number.isFinite(candidates[0].ratio))throw new Error('角の半径を読み取れませんでした。');
-            rounded.push(shape);geometry.set(shape,candidates[0]);
-          }
+          geometry.set(shape,candidates[0]);
         }
       }
     }
+    return geometry;
+  }
+  async function roundedSelection(context,selected){
+    if(!Office.context.requirements.isSetSupported('PowerPointApi','1.10'))throw new Error('角丸の操作にはPowerPointApi 1.10以上が必要です。');
+    const shapes=selected??await selection(context);
+    const geometric=shapes.filter(s=>s.type==='GeometricShape');
+    geometric.forEach(s=>s.load('id,name,width,height,left,top,rotation,zOrderPosition'));await context.sync();
+    const geometry=await readGeometry(context,geometric);
+    const rounded=geometric.filter(s=>geometry.get(s).preset==='roundRect');
+    const rectangles=geometric.filter(s=>geometry.get(s).preset==='rect');
+    if(rounded.some(s=>!Number.isFinite(geometry.get(s).ratio)))throw new Error('角の半径を読み取れませんでした。');
     rounded.forEach(s=>s.adjustments.load('count'));if(rounded.length)await context.sync();
     if(rounded.some(s=>s.adjustments.count!==1))throw new Error('対応していない角丸設定が含まれています。');
     return {shapes,rounded,rectangles,geometry};
@@ -835,6 +848,18 @@
       return radiusOf(context,rounded[0],geometry);
     });
     await refresh();await persist(C.add(palette,'roundings',captured.value,$('rounding-fields').hidden?'':$('rounding-name').value,{mode:'radius',scale:captured.scale}));
+  }
+  async function applyPaths(mode,distance=$('offset-mm').value){
+    if(!window.FileStylePaths)throw new Error('file-style-paths.js を配置して開き直してください。');
+    const mm=C.offset(distance);
+    if(mode==='offset'){
+      if(mm===null)throw new Error('距離は±0.01〜100 mmで指定してください。');
+      $('offset-mm').value=String(mm);
+    }
+    const result=await window.FileStylePaths.run({mode,mm,readGeometry,color:$('path-color').value,
+      hide:mode==='outline'&&$('path-hide').checked,status,download:$('path-download')});
+    const notes=[result.svg?'SVG '+result.svg+'件。':'',result.skipped?'対象外 '+result.skipped+'件。':''].filter(Boolean);
+    status(result.count+'件を追加。'+notes.join(' '),result.skipped?'warning':'success');
   }
   async function applyRounding(item){
     if(item.mode!=='radius')throw new Error('旧設定には半径情報がありません。基準の角丸を再登録してください。');
@@ -989,6 +1014,9 @@
       $('review-summary').textContent='file-style-review.js を読み込めません。更新ファイルを確認してください。';
     }
     $('fit-to-slide').addEventListener('click',()=>action(fitToSlide));
+    $('save-offset').addEventListener('click',()=>action(()=>register('offsets',$('offset-mm').value,'')));
+    $('offset-form').addEventListener('submit',e=>{e.preventDefault();action(()=>applyPaths('offset'));});
+    $('path-outline').addEventListener('click',()=>action(()=>applyPaths('outline')));
     $('capture-rounding').addEventListener('click',()=>action(captureRounding));
     $('slide-copy').addEventListener('click',()=>action(copySlide));
     $('slide-retry').addEventListener('click',()=>action(retrySlide));

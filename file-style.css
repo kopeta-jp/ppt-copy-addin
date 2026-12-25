@@ -212,3 +212,15 @@ dialog p {font-size:13px;overflow-wrap:anywhere;line-height:1.7;margin:12px 0 18
 #style-panel #fonts {margin-top:18px}
 #review-sample {max-height:8em;overflow:auto}
 #review-fix,#library-select {text-overflow:ellipsis}
+#offset-form input[type=number] {text-align:right}
+#offset-form button {min-width:58px}
+#offsets {grid-template-columns:repeat(auto-fit,minmax(min(78px,100%),1fr));margin-top:12px}
+#offsets:empty {display:none}
+#offsets .apply {justify-content:center;text-align:center;min-height:32px;padding:5px 3px}
+#offsets .label {font-size:12px}
+#offset-form input[type=color] {flex:none;width:38px}
+.path-keep input[type=checkbox] {flex:none}
+.path-note {margin-top:8px}
+.path-keep {margin-top:12px;color:#42526a;cursor:pointer}
+#path-download {margin-top:10px;width:100%;font-size:12px}
+#path-outline svg {color:var(--blue);width:18px;height:18px}

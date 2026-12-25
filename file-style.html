@@ -4,14 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Style Kit</title>
-  <link rel="stylesheet" href="file-style.css?v=2.4.1">
+  <link rel="stylesheet" href="file-style.css?v=2.5.0">
   <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
-  <script defer src="file-style-core.js?v=2.4.0"></script>
+  <script defer src="file-style-core.js?v=2.5.0"></script>
   <script defer src="file-style-audit.js?v=2.4.0"></script>
   <script defer src="file-style-review.js?v=2.4.0"></script>
   <script defer src="file-style-jszip.min.js?v=1.16.0"></script>
   <script defer src="file-style-xml.js?v=2.4.0"></script>
-  <script defer src="file-style.js?v=2.4.1"></script>
+  <script defer src="file-style-paths.js?v=2.5.0"></script>
+  <script defer src="file-style.js?v=2.5.0"></script>
 </head>
 <body>
 <main>
@@ -107,6 +108,29 @@
           </div>
           <p id="replace-notice" class="warning" hidden>元のスライドを置換します。リンクは引き継ぎ対象外です。</p>
         </fieldset>
+      </section>
+      <section>
+        <div class="heading">
+          <h2>パスのオフセット</h2>
+          <button id="save-offset" type="button" class="link" title="入力した距離を登録" disabled>距離を登録</button>
+        </div>
+        <form id="offset-form" class="row">
+          <input id="path-color" type="color" value="#2155CD" aria-label="オフセットの色" title="オフセットの色" list="path-palette" disabled>
+          <datalist id="path-palette"></datalist>
+          <input type="number" id="offset-mm" step="any" min="-100" max="100" value="0.5" aria-label="オフセット距離（mm）" required disabled>
+          <span>mm</span><button type="submit" class="primary" disabled>適用</button>
+        </form>
+        <div id="offsets" class="list"></div>
+        <p class="hint path-note">＋は外側、−は内側</p>
+      </section>
+      <section>
+        <div class="heading"><h2>パスのアウトライン</h2></div>
+        <button id="path-outline" type="button" class="full" disabled>
+          <svg viewBox="0 0 22 22" aria-hidden="true"><path d="M2 19 9 3h4l7 16h-4l-1.6-4H7.6L6 19ZM9 12h4l-2-5Z"/></svg>文字・線をアウトライン化
+        </button>
+        <label class="row path-keep"><input id="path-hide" type="checkbox" disabled>元の文字・線を非表示</label>
+        <p class="hint path-note">文字は輪郭をSVGで追加</p>
+        <a id="path-download" class="download-link" hidden>SVGを保存</a>
       </section>
       <section>
         <div class="heading"><h2>スケール</h2><span class="hint" id="anchor-name">基準点　左上</span></div>
@@ -215,7 +239,7 @@
       <section>
         <div class="heading"><h2>登録内容の管理</h2><button id="settings-done" class="link" disabled>完了</button></div>
         <select id="manage-kind" aria-label="管理する項目">
-          <option value="colors">カラー</option><option value="textStyles">文字スタイル</option><option value="fonts">フォント</option><option value="sizes">フォントサイズ</option><option value="roundings">角丸の統一</option><option value="dimensions">画像・図形のサイズ</option>
+          <option value="colors">カラー</option><option value="textStyles">文字スタイル</option><option value="fonts">フォント</option><option value="sizes">フォントサイズ</option><option value="roundings">角丸の統一</option><option value="offsets">オフセット</option><option value="dimensions">画像・図形のサイズ</option>
         </select>
         <div class="list" id="manage-list"></div>
       </section>
@@ -250,7 +274,7 @@
           <label for="import-json">設定テキスト</label><textarea id="import-json" rows="6" spellcheck="false" placeholder="設定テキストを貼り付け"></textarea><button id="import-text" class="primary full" disabled>読み込む</button>
         </details>
       </section>
-      <footer>Style Kit · 2.4.1</footer>
+      <footer>Style Kit · 2.5.0</footer>
     </div>
   </div>
   <div id="feedback">
