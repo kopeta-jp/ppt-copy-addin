@@ -1,4 +1,4 @@
-// Style Kit 2.5.1. Read the selected objects, then add one independent object per result.
+// Style Kit 2.5.2. Read the selected objects, then add one independent object per result.
 (function(root){
   'use strict';
   const PT=72/25.4,MAX_PIXELS=4000000,MAX_SIDE=4096,MAX_SVG=900000;
@@ -127,30 +127,138 @@
     if(data.length>MAX_SVG)fail(complexity);
     return data;
   }
-  async function textPath(png,s,offset,color){
-    if(!png||png.length>30000000)fail('文字の描画データを取得できません。');
+  async function pngImage(png){
+    if(!png||png.length>30000000)fail('描画データを取得できません。');
     const image=new Image();
     await new Promise((resolve,reject)=>{
-      image.onload=resolve;image.onerror=()=>reject(new Error('文字画像を読み取れません。'));
-      image.src='data:image/png;base64,'+png.replace(/^data:image\/png;base64,/i,'');
+      image.onload=resolve;image.onerror=()=>reject(new Error('描画した画像を読み取れません。'));
+      image.src='data:image/png;base64,'+png.replace(/^data:image\/png;base64,/i,'').replace(/\s/g,'');
     });
-    const iw=image.naturalWidth,ih=image.naturalHeight,scale=iw/s.width;
-    if(!iw||!ih||Math.abs(ih-s.height*scale)>Math.max(2,ih*.015))
-      fail('文字画像の縦横比が一致しません。回転や影を外してください。');
-    const extend=Math.max(0,offset),pad=3+Math.ceil(extend*scale);
-    const w=iw+2*pad,h=ih+2*pad;
-    if(w*h>MAX_PIXELS||Math.max(w,h)>MAX_SIDE)fail('文字画像が大きすぎます。範囲かオフセットを小さくしてください。');
+    if(!image.naturalWidth||!image.naturalHeight)fail('空の画像が返されました。');
+    return image;
+  }
+  function sampleImage(image,w,h){
     const canvas=document.createElement('canvas');
-    canvas.width=iw;canvas.height=ih;
+    canvas.width=w;canvas.height=h;
     const ctx=canvas.getContext('2d',{willReadFrequently:true});
     if(!ctx)fail('文字を描画できません。');
-    ctx.drawImage(image,0,0);
-    const pixels=ctx.getImageData(0,0,iw,ih).data;
-    canvas.width=canvas.height=1;
+    try{
+      ctx.drawImage(image,0,0,w,h);
+      return ctx.getImageData(0,0,w,h).data;
+    }finally{canvas.width=canvas.height=1;}
+  }
+  // At most one read-only slide render per command, only for a mismatched shape PNG.
+  // The slide is a reference for placement. Only pixels from the selected shape are traced.
+  function slideReference(context,slide){
+    let task;
+    async function read(){
+      const page=context.presentation.pageSetup;
+      if(!page||typeof slide.getImageAsBase64!=='function')return null;
+      page.load('slideWidth,slideHeight');await context.sync();
+      const pw=page.slideWidth,ph=page.slideHeight;
+      if(!(pw>0&&ph>0))return null;
+      const width=Math.max(1,Math.floor(Math.min(3072,3072*pw/ph,Math.sqrt(MAX_PIXELS*pw/ph))));
+      const result=slide.getImageAsBase64({width});await context.sync();
+      const image=await pngImage(result.value);
+      const w=image.naturalWidth,h=image.naturalHeight;
+      if(w*h>MAX_PIXELS+5000||Math.abs(h-w*ph/pw)>2)return null;
+      return {pixels:sampleImage(image,w,h),w,h,xScale:w/pw,yScale:h/ph};
+    }
+    return ()=>task||(task=read().catch(()=>null));
+  }
+  function inkBounds(pixels,w,h,threshold){
+    let left=w,top=h,right=0,bottom=0,count=0;
+    for(let y=0,i=3;y<h;y++)for(let x=0;x<w;x++,i+=4){
+      if(pixels[i]<=threshold)continue;
+      left=Math.min(left,x);right=Math.max(right,x+1);
+      top=Math.min(top,y);bottom=Math.max(bottom,y+1);count++;
+    }
+    return {left,top,width:right-left,height:bottom-top,count};
+  }
+  // Match the visible lettering, not the transparent edges of its image. Reject
+  // same-color backgrounds or nearby graphics unless the actual glyphs match.
+  function registerInk(ref,s,src,iw,bounds,rgb,threshold){
+    if(!ref)return null;
+    const {pixels,w,h,xScale:sx,yScale:sy}=ref;
+    const x0=Math.max(0,Math.floor(s.left*sx)),x1=Math.min(w,Math.ceil((s.left+s.width)*sx));
+    const y0=Math.max(0,Math.floor(s.top*sy)),y1=Math.min(h,Math.ceil((s.top+s.height)*sy));
+    if(x0>=x1||y0>=y1)return null;
+    const near=(x,y,t)=>{
+      if(x<0||y<0||x>=w||y>=h)return false;
+      const i=(y*w+x)*4;
+      return pixels[i+3]>127&&Math.max(Math.abs(pixels[i]-rgb[0]),Math.abs(pixels[i+1]-rgb[1]),Math.abs(pixels[i+2]-rgb[2]))<=t;
+    };
+    let l=x1,r=x0,t=y1,b=y0,count=0;
+    for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++){
+      if(!near(x,y,24))continue;
+      l=Math.min(l,x);r=Math.max(r,x+1);t=Math.min(t,y);b=Math.max(b,y+1);count++;
+    }
+    if(count<12||count>(x1-x0)*(y1-y0)*.88)return null;
+    const dw=r-l,dh=b-t;
+    // Use the longer span for scale. A single factor keeps circles round and
+    // offsets in physical units, even when padding is unequal on the two axes.
+    const scale=dw>=dh?bounds.width*sx/dw:bounds.height*sy/dh;
+    const a=sx/scale,c=sy/scale;
+    if(Math.abs(bounds.width*a-dw)>Math.max(3,dw*.05)||
+       Math.abs(bounds.height*c-dh)>Math.max(3,dh*.05))return null;
+    const cx=bounds.left+bounds.width/2,cy=bounds.top+bounds.height/2;
+    const baseX=(l+r)/2-cx*a,baseY=(t+b)/2-cy*c;
+    const step=Math.max(1,Math.floor(Math.sqrt(bounds.width*bounds.height/5000)));
+    let hits=0,ink=0,bg=0,extra=0;
+    for(let y=bounds.top;y<bounds.top+bounds.height;y+=step){
+      for(let x=bounds.left;x<bounds.left+bounds.width;x+=step){
+        const match=near(Math.floor(baseX+(x+.5)*a),Math.floor(baseY+(y+.5)*c),64);
+        if(src[(y*iw+x)*4+3]>threshold){ink++;if(match)hits++;}
+        else{bg++;if(match)extra++;}
+      }
+    }
+    if(ink<8||hits<.7*ink||extra>.25*bg)return null;
+    return {scale,left:baseX/sx,top:baseY/sy};
+  }
+  async function placement(s,iw,ih,pixels,rgb,alpha,reference){
+    const scale=s.width>=s.height?iw/s.width:ih/s.height;
+    const centered=k=>({scale:k,left:s.left+(s.width-iw/k)/2,top:s.top+(s.height-ih/k)/2});
+    if(Math.max(Math.abs(iw-s.width*scale),Math.abs(ih-s.height*scale))<=2)return centered(scale);
+    const bounds=inkBounds(pixels,iw,ih,alpha/2);
+    if(!bounds.count)fail('表示されている文字がありません。');
+    const match=registerInk(await reference(),s,pixels,iw,bounds,rgb,alpha/2);
+    if(match)return match;
+    // Never stretch one axis to fit. Fit the ink in the frame and keep the
+    // original visible when the slide cannot give a reliable registration.
+    const k=Math.max(scale,bounds.width/s.width,bounds.height/s.height);
+    const fallback=centered(k);
+    for(const axis of ['left','top']){
+      const size=axis==='left'?'width':'height';
+      const start=s[axis]-bounds[axis]/k;
+      const end=start+s[size]-bounds[size]/k;
+      fallback[axis]=Math.max(start,Math.min(end,fallback[axis]));
+    }
+    return {...fallback,estimated:true};
+  }
+
+  async function textPath(png,s,offset,color,reference){
+    const image=await pngImage(png);
+    const rawW=image.naturalWidth,rawH=image.naturalHeight;
+    const limit=(w,h)=>Math.min(1,(MAX_SIDE-12)/Math.max(w,h),Math.sqrt((MAX_PIXELS-100000)/(w*h)));
+    const cap=limit(rawW,rawH);
+    let iw=Math.max(1,Math.floor(rawW*cap)),ih=Math.max(1,Math.floor(rawH*cap));
+    let pixels=sampleImage(image,iw,ih);
     let maxAlpha=0,ink=0,dominant=0;
     for(let i=3;i<pixels.length;i+=4)if(pixels[i]>maxAlpha){maxAlpha=pixels[i];dominant=i-3;}
     if(maxAlpha<10)fail('表示されている文字がありません。');
     const rgb=[pixels[dominant],pixels[dominant+1],pixels[dominant+2]];
+
+    const pos=await placement(s,iw,ih,pixels,rgb,maxAlpha,reference);
+    let scale=pos.scale;
+    const extra=2*Math.max(0,offset)*scale,shrink=limit(iw+extra,ih+extra);
+    if(shrink<1){
+      iw=Math.max(1,Math.round(iw*shrink));ih=Math.max(1,Math.round(ih*shrink));
+      scale*=shrink;
+      pixels=sampleImage(image,iw,ih);
+    }
+    const pad=3+Math.ceil(Math.max(0,offset)*scale);
+    const w=iw+2*pad,h=ih+2*pad;
+    if(w*h>MAX_PIXELS||Math.max(w,h)>MAX_SIDE)fail('文字画像が大きすぎます。範囲かオフセットを小さくしてください。');
     const field=new Float32Array(w*h);field.fill(-.5);
     let colored=0;
     for(let y=0,i=0;y<ih;y++){
@@ -169,9 +277,10 @@
     await pause();
     offsetField(field,w,h,offset*scale);
     await pause();
-    const path=trace(field,w,h),px=s.width/iw,py=s.height/ih;
+    const path=trace(field,w,h);
     return {svg:svg(w,h,path,color,offset?1:Math.round(maxAlpha/255*1000)/1000),
-      box:{left:s.left-pad*px,top:s.top-pad*py,width:w*px,height:h*py},rotation:0,text:true};
+      box:{left:pos.left-pad/scale,top:pos.top-pad/scale,width:w/scale,height:h/scale},
+      rotation:0,text:true,estimated:!!pos.estimated};
   }
 
   function centered(s,width,height){
@@ -294,6 +403,7 @@
           if(plan)plans.push({...plan,source:fingerprint(s)});
         }
       }
+      const reference=slideReference(context,slide);
       for(const [i,{s,text}] of textItems.entries()){
         status('文字の輪郭を取得中… '+(i+1)+' / '+textItems.length);
         const extra=2*Math.max(0,offset),w=s.width+extra,h=s.height+extra;
@@ -301,7 +411,7 @@
         if(scale<1||offset&&Math.abs(offset)*scale<.45)fail('この文字サイズでは距離を正確に表現できません。ボックスを小さくするか距離を広げてください。');
         const result=s.getImageAsBase64({width:Math.max(1,Math.floor(s.width*scale))});
         await context.sync();
-        const plan=await textPath(result.value,s,offset,offset?color:null);
+        const plan=await textPath(result.value,s,offset,offset?color:null,reference);
         // Only compare text in memory during this operation. It is never included in the SVG or settings.
         plans.push({...plan,source:fingerprint(s),originalText:text.text});
       }
@@ -436,6 +546,7 @@
       }
       if(hide){
         for(const {source,plan} of pairs){
+          if(plan.estimated)continue;
           if(plan.text||plan.source.type==='Line')source.visible=false;
           else source.lineFormat.visible=false;
         }
@@ -464,7 +575,9 @@
       const msg=e?.message||'パスを追加できませんでした。';
       fail((ids.length?ids.length+'件を追加後に停止。':'')+msg);
     }
-    return {count:ids.length,skipped:batch.skipped,svg};
+    const estimated=batch.plans.filter(p=>p.estimated).length;
+    const warning=estimated?estimated+'件は位置を推定しました。該当する元の文字は残しています。':'';
+    return {count:ids.length,skipped:batch.skipped,svg,warning};
   }
   root.FileStylePaths={run};
 })(window);

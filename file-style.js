@@ -864,8 +864,8 @@
         'このテキストボックス全体に'+(mode==='offset'?'オフセットを適用します。':'アウトラインを追加します。')+
         (hide?'元の文字は非表示になります。':''),'全体に適用',true)});
     if(result.cancelled){status('');return;}
-    const notes=[result.svg?'SVG '+result.svg+'件。':'',result.skipped?'対象外 '+result.skipped+'件。':''].filter(Boolean);
-    status(result.count+'件を追加。'+notes.join(' '),result.skipped?'warning':'success');
+    const notes=[result.svg?'SVG '+result.svg+'件。':'',result.skipped?'対象外 '+result.skipped+'件。':'',result.warning].filter(Boolean);
+    status(result.count+'件を追加。'+notes.join(' '),result.skipped||result.warning?'warning':'success');
   }
   async function applyRounding(item){
     if(item.mode!=='radius')throw new Error('旧設定には半径情報がありません。基準の角丸を再登録してください。');
