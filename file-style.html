@@ -12,7 +12,7 @@
   <script defer src="file-style-jszip.min.js?v=1.16.0"></script>
   <script defer src="file-style-xml.js?v=2.4.0"></script>
   <script defer src="file-style-paths.js?v=2.5.2"></script>
-  <script defer src="file-style.js?v=2.6.1"></script>
+  <script defer src="file-style.js?v=2.7.0"></script>
 </head>
 <body>
 <main>
@@ -193,6 +193,11 @@
           <button id="key-clear" class="link" disabled>基準を解除</button>
         </div>
       </section>
+      <section aria-label="位置の入れ替え">
+        <button id="swap-positions" type="button" class="full" title="サイズを保ち、中心位置を入れ替えます" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h17m-5-5 5 5-5 5m6 5H4m5-5-5 5 5 5"/></svg>選択した2つの位置を入れ替え
+        </button>
+      </section>
       <section>
         <div class="heading"><h2>画像の一括整列</h2><span class="hint">間隔（mm）</span></div>
         <form id="grid-form">
@@ -278,7 +283,7 @@
           <label for="import-json">設定テキスト</label><textarea id="import-json" rows="6" spellcheck="false" placeholder="設定テキストを貼り付け"></textarea><button id="import-text" class="primary full" disabled>読み込む</button>
         </details>
       </section>
-      <footer>Style Kit · 2.6.1</footer>
+      <footer>Style Kit · 2.7.0</footer>
     </div>
   </div>
   <div id="feedback">

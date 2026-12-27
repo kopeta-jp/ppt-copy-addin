@@ -97,6 +97,7 @@
     }));
     $('fit-inside').addEventListener('click',()=>action(()=>fitToSlide(true)));
     $('fit-cover').addEventListener('click',()=>action(coverSlide));
+    $('swap-positions').addEventListener('click',()=>action(swapPositions));
     $('grid-form').addEventListener('submit',e=>{e.preventDefault();action(arrangeImages);});
     $('text-style-form').addEventListener('submit',event=>{event.preventDefault();action(captureTextStyle);});
     $('key-capture').addEventListener('click',()=>action(captureKey));
@@ -988,6 +989,71 @@
     if(result.cancelled){status('置換を中止しました。','success');return;}
     const skipped=result.skipped?` 対象外：${result.skipped}件。`:'';
     status(`${result.count}件を${replace?'反映':'変更済みコピーに反映'}。${result.slides}スライド。${skipped}リンクは引き継ぎ対象外です。`,'warning');
+  }
+  async function swapSelection(context){
+    const p=context.presentation,slides=p.getSelectedSlides(),shapes=p.getSelectedShapes();
+    slides.load('items/id');
+    shapes.load('items/id,items/left,items/top,items/width,items/height');
+    await context.sync();
+    const items=shapes.items;
+    if(slides.items.length!==1||items.length!==2||items[0].id===items[1].id)
+      throw new Error('同じスライドでオブジェクトを2つ選択してください。');
+    if(items.some(s=>![s.left,s.top,s.width,s.height].every(Number.isFinite)||s.width<0||s.height<0))
+      throw new Error('位置やサイズを取得できないオブジェクトがあります。');
+    return {slideId:slides.items[0].id,items};
+  }
+  const nearPoint=(a,b)=>Math.abs(a-b)<.01;
+  const atPosition=(s,p)=>nearPoint(s.left,p.left)&&nearPoint(s.top,p.top);
+  async function restoreSwap(slideId,plans){
+    // A host can reject a locked object after moving its partner. Only undo our
+    // own coordinates, and only while the same pair is still selected.
+    return PowerPoint.run(async context=>{
+      const current=await swapSelection(context);
+      if(current.slideId!==slideId)return false;
+      const pair=plans.map(p=>current.items.find(s=>s.id===p.id));
+      const axes=['left','top'];
+      if(pair.some((s,i)=>!s||!nearPoint(s.width,plans[i].width)||!nearPoint(s.height,plans[i].height)||
+         axes.some(k=>!nearPoint(s[k],plans[i].from[k])&&!nearPoint(s[k],plans[i].to[k]))))return false;
+      if(pair.every((s,i)=>atPosition(s,plans[i].from)))return true;
+      pair.forEach((s,i)=>{
+        for(const k of axes)if(!nearPoint(s[k],plans[i].from[k]))s[k]=plans[i].from[k];
+        s.load('left,top');
+      });
+      await context.sync();
+      return pair.every((s,i)=>atPosition(s,plans[i].from));
+    });
+  }
+  async function swapPositions(){
+    let pending=null;
+    try{
+      const moved=await PowerPoint.run(async context=>{
+        const {slideId,items}=await swapSelection(context);
+        // Snapshot both centers before assigning either proxy. No resizing,
+        // reordering, ungrouping or slide export is needed.
+        const plans=items.map((s,i)=>{
+          const other=items[1-i];
+          return {id:s.id,width:s.width,height:s.height,from:{left:s.left,top:s.top},
+            to:{left:other.left+(other.width-s.width)/2,top:other.top+(other.height-s.height)/2}};
+        });
+        if(plans.every(p=>atPosition(p.from,p.to)))return false;
+        pending={slideId,plans};
+        items.forEach((s,i)=>{
+          const {from,to}=plans[i];
+          if(!nearPoint(from.left,to.left))s.left=to.left;
+          if(!nearPoint(from.top,to.top))s.top=to.top;
+          s.load('left,top');
+        });
+        await context.sync();
+        if(!items.every((s,i)=>atPosition(s,plans[i].to)))throw new Error('位置を確認できません。');
+        return true;
+      });
+      status(moved?'2つの位置を入れ替えました。':'中心位置が同じため、変更はありません。','success');
+    }catch(e){
+      if(!pending)throw e;
+      const restored=await restoreSwap(pending.slideId,pending.plans).catch(()=>false);
+      throw new Error(restored?'入れ替えできません。元の位置を維持しました。ロックを確認してください。':
+        '入れ替えを完了できませんでした。2つの位置を確認してください。');
+    }
   }
   async function arrangeImages(){
     if(!Office.context.requirements.isSetSupported('PowerPointApi','1.10'))throw new Error('PowerPointApi 1.10以上が必要です。');
