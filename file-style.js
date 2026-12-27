@@ -785,6 +785,7 @@
       owners.forEach(o=>o.slide.load('id'));await context.sync();
       const groups=new Map();for(const o of owners){if(!groups.has(o.slide.id))groups.set(o.slide.id,{slide:o.slide,shapes:[]});groups.get(o.slide.id).shapes.push(o.shape);}
       const element=(node,name)=>Array.from(node.getElementsByTagName('*')).find(n=>n.localName===name);
+      const child=(node,name)=>Array.from(node?.childNodes||[]).find(n=>n.nodeType===1&&n.localName===name);
       const sameBox=(record,shape)=>record.box&&['left','top','width','height'].every(k=>Number.isFinite(shape[k])&&Math.abs(record.box[k]-shape[k])<=0.15);
       for(const group of groups.values()){
         const exported=group.slide.exportAsBase64();await context.sync();
@@ -798,23 +799,32 @@
         // Use local names, then cross-check identity with unchanged geometry and stacking order.
         const nodes=tree?Array.from(tree.childNodes).filter(n=>n.nodeType===1&&['sp','pic','graphicFrame','grpSp','cxnSp','contentPart'].includes(n.localName)):[];
         const records=nodes.map((node,zOrder)=>{
-          const props=element(node,'cNvPr'),geom=element(node,'prstGeom'),transform=element(node,'xfrm');
+          // A picture's crop shape belongs to p:pic/p:spPr. Ignore effects, source
+          // image dimensions and any geometry inside an extension or nested group.
+          const picture=node.localName==='pic',spPr=child(node,'spPr');
+          const props=element(node,'cNvPr'),geom=child(spPr,'prstGeom'),transform=child(spPr,'xfrm');
           const off=transform&&element(transform,'off'),ext=transform&&element(transform,'ext');
           const box=off&&ext?{left:Number(off.getAttribute('x'))/12700,top:Number(off.getAttribute('y'))/12700,width:Number(ext.getAttribute('cx'))/12700,height:Number(ext.getAttribute('cy'))/12700}:null;
-          const guide=geom&&Array.from(geom.getElementsByTagName('*')).find(n=>n.localName==='gd'&&n.getAttribute('name')==='adj');
-          const formula=guide?.getAttribute('fmla'),adjustment=guide&&/^val\s+-?\d+(\.\d+)?$/.test(formula||'')?Number(formula.trim().split(/\s+/)[1])/100000:guide?NaN:16667/100000;
+          const guides=Array.from(child(geom,'avLst')?.childNodes||[]).filter(n=>n.localName==='gd');
+          const guide=guides.find(n=>n.getAttribute('name')==='adj');
+          const formula=guide?.getAttribute('fmla')?.trim()||'';
+          let adjustment=16667/100000; // roundRect default when the adjustment list is empty
+          if(guide)adjustment=/^val\s+-?\d+(\.\d+)?$/.test(formula)?Number(formula.split(/\s+/)[1])/100000:NaN;
+          if(picture&&guides.length&&(!guide||guides.length!==1))adjustment=NaN;
           const line=element(node,'ln');
           const flip=axis=>/^(1|true)$/.test(transform?.getAttribute(axis));
           const ends=['headEnd','tailEnd'].map(end=>line&&element(line,end)?.getAttribute('type'));
-          return {id:props?.getAttribute('id'),name:props?.getAttribute('name'),preset:['sp','cxnSp'].includes(node.localName)?geom?.getAttribute('prst'):null,
+          return {id:props?.getAttribute('id'),name:props?.getAttribute('name'),picture,custom:!!child(spPr,'custGeom'),
+            preset:(picture||['sp','cxnSp'].includes(node.localName))?geom?.getAttribute('prst'):null,
             flip:flip('flipH')!==flip('flipV'),arrows:ends.some(v=>v&&v!=='none'),cap:line?.getAttribute('cap'),
             join:line&&['round','bevel','miter'].find(kind=>element(line,kind)),inset:line?.getAttribute('algn')==='in',
             box,zOrder,rawRatio:adjustment,ratio:Math.max(0,Math.min(.5,adjustment))};
         });
         for(const shape of group.shapes){
-          let candidates=records.filter(r=>r.id===String(shape.id)&&(sameBox(r,shape)?r.name===shape.name||r.zOrder===shape.zOrderPosition:!r.box&&r.name===shape.name));
-          if(candidates.length!==1)candidates=records.filter(r=>r.name===shape.name&&sameBox(r,shape));
-          if(candidates.length!==1)candidates=records.filter(r=>sameBox(r,shape));
+          const sameKind=records.filter(r=>r.picture===(shape.type==='Image'));
+          let candidates=sameKind.filter(r=>r.id===String(shape.id)&&(sameBox(r,shape)?r.name===shape.name||r.zOrder===shape.zOrderPosition:!r.box&&r.name===shape.name));
+          if(candidates.length!==1)candidates=sameKind.filter(r=>r.name===shape.name&&sameBox(r,shape));
+          if(candidates.length!==1)candidates=sameKind.filter(r=>sameBox(r,shape));
           if(candidates.length>1)candidates=candidates.filter(r=>r.zOrder===shape.zOrderPosition);
           if(candidates.length!==1)throw new Error('図形情報を照合できません。グループ内の図形は解除して再試行してください。');
           geometry.set(shape,candidates[0]);
@@ -826,32 +836,105 @@
   async function roundedSelection(context,selected){
     if(!Office.context.requirements.isSetSupported('PowerPointApi','1.10'))throw new Error('角丸の操作にはPowerPointApi 1.10以上が必要です。');
     const shapes=selected??await selection(context);
-    const geometric=shapes.filter(s=>s.type==='GeometricShape');
-    geometric.forEach(s=>s.load('id,name,width,height,left,top,rotation,zOrderPosition'));await context.sync();
-    const geometry=await readGeometry(context,geometric);
-    const rounded=geometric.filter(s=>geometry.get(s).preset==='roundRect');
-    const rectangles=geometric.filter(s=>geometry.get(s).preset==='rect');
+    const targets=shapes.filter(s=>s.type==='GeometricShape'||s.type==='Image');
+    targets.forEach(s=>s.load('id,name,width,height,left,top,rotation,zOrderPosition'));await context.sync();
+    const geometry=await readGeometry(context,targets);
+    const rounded=targets.filter(s=>geometry.get(s).preset==='roundRect');
+    const rectangles=targets.filter(s=>s.type==='GeometricShape'&&geometry.get(s).preset==='rect');
     if(rounded.some(s=>!Number.isFinite(geometry.get(s).ratio)))throw new Error('角の半径を読み取れませんでした。');
-    rounded.forEach(s=>s.adjustments.load('count'));if(rounded.length)await context.sync();
-    if(rounded.some(s=>s.adjustments.count!==1))throw new Error('対応していない角丸設定が含まれています。');
+    const adjustable=rounded.filter(s=>s.type==='GeometricShape');
+    adjustable.forEach(s=>s.adjustments.load('count'));if(adjustable.length)await context.sync();
+    if(adjustable.some(s=>s.adjustments.count!==1))throw new Error('対応していない角丸設定が含まれています。');
     return {shapes,rounded,rectangles,geometry};
   }
   async function radiusOf(context,shape,geometry){
+      const {ratio,rawRatio,box}=geometry.get(shape);
+      const picture=shape.type==='Image';
+      // For pictures invert the XML conversion using the displayed crop frame.
+      // Only geometric shapes need Office.js adjustment-unit calibration.
+      const frame=picture&&box?box:shape,short=Math.min(frame.width,frame.height);
+      if(!Number.isFinite(short)||short<=0)throw new Error('画像または図形の寸法を取得できません。');
+      if(picture){
+        if(!(ratio>0))throw new Error('この画像には角丸が設定されていません。');
+        return {value:ratio*short,scale:1,mode:'radius',short};
+      }
       const result=shape.adjustments.get(0);await context.sync();
       if(C.rounding(result.value)===null)throw new Error('角丸の設定を取得できません。');
-      const short=Math.min(shape.width,shape.height),ratio=geometry.get(shape).ratio;
-      if(!Number.isFinite(short)||short<=0)throw new Error('図形の寸法を取得できません。');
-      const rawRatio=geometry.get(shape).rawRatio,scale=rawRatio>0?result.value/rawRatio:1;
+      const scale=rawRatio>0?result.value/rawRatio:1;
       if(!Number.isFinite(scale)||scale<=0)throw new Error('丸みの調整値と半径を対応づけられません。');
       return {value:ratio*short,scale,mode:'radius'};
   }
+  // Only infer a radius for a plain picture whose visible silhouette matches
+  // four equal circular corners. Do not guess from RGB or the slide background.
+  function transparentRadius(data,w,h){
+    let peak=0;
+    for(let i=3;i<data.length;i+=4)peak=Math.max(peak,data[i]);
+    if(peak<64)return null;
+    const threshold=peak/2,opaque=(x,y)=>data[(y*w+x)*4+3]>threshold;
+    let l=w,t=h,r=-1,b=-1;
+    for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+      if(!opaque(x,y))continue;
+      l=Math.min(l,x);t=Math.min(t,y);r=Math.max(r,x);b=Math.max(b,y);
+    }
+    const width=r-l+1,height=b-t+1,limit=Math.min(width,height)/2;
+    if(limit<12||opaque(l,t)||opaque(r,t)||opaque(l,b)||opaque(r,b))return null;
+    // Each corner cuts out a square minus a quarter circle. Test all four
+    // independently, then verify the silhouette against the fitted radius.
+    const missing=[0,0,0,0];
+    for(let y=t;y<=b;y++)for(let x=l;x<=r;x++){
+      // Retain fractional coverage at antialiased edges.
+      missing[Number(x-l>=width/2)+2*Number(y-t>=height/2)]+=1-data[(y*w+x)*4+3]/peak;
+    }
+    const radii=missing.map(area=>Math.sqrt(area/(1-Math.PI/4)));
+    const radius=Math.min(limit,radii.reduce((a,b)=>a+b,0)/4);
+    if(radius<7||radii.some(v=>Math.abs(v-radius)>Math.max(1.3,radius*.025)))return null;
+    if(Math.abs(width-height)<3&&limit-radius<2)return null; // circle
+    const tol=Math.min(2,radius*.12);
+    for(let y=t;y<=b;y++)for(let x=l;x<=r;x++){
+      const dx=Math.max(0,radius-Math.min(x-l,r-x)-.5);
+      const dy=Math.max(0,radius-Math.min(y-t,b-y)-.5);
+      const d2=dx*dx+dy*dy;
+      if(opaque(x,y)?d2>(radius+tol)**2:d2<(radius-tol)**2)return null;
+    }
+    return radius;
+  }
+  async function pictureRadius(context,shape,record){
+    const unsupported='画像の角丸を読み取れません。PowerPointで角丸四角形にトリミングした画像を選択してください。';
+    if(record.custom||record.preset&&record.preset!=='rect'||shape.rotation%90||
+        !(shape.width>0&&shape.height>0)||typeof shape.getImageAsBase64!=='function')throw new Error(unsupported);
+    const box=shapeBounds(shape),scale=Math.min(8,1536/Math.max(box.width,box.height));
+    const png=await nativePicture(context,box,scale);
+    const ctx=pictureCanvas(box.width*scale,box.height*scale),{width,height}=ctx.canvas;
+    try{
+      await drawPicture(ctx,png,box,box.left,box.top,scale);
+      const px=transparentRadius(ctx.getImageData(0,0,width,height).data,width,height);
+      if(!px)throw new Error(unsupported);
+      return {value:px/scale,scale:1,mode:'radius',estimated:true};
+    }finally{ctx.canvas.width=ctx.canvas.height=1;}
+  }
   async function captureRounding(){
     const captured=await PowerPoint.run(async context=>{
-      const {shapes,rounded,geometry}=await roundedSelection(context);
-      if(shapes.length!==1||rounded.length!==1)throw new Error('基準の角丸四角形を1つだけ選択してください。');
+      const selected=await selection(context);
+      if(selected.length!==1)throw new Error('角丸四角形または角丸の画像を1つだけ選択してください。');
+      const {rounded,geometry}=await roundedSelection(context,selected);
+      if(!rounded.length){
+        if(selected[0].type==='Image')return pictureRadius(context,selected[0],geometry.get(selected[0]));
+        throw new Error('角丸四角形または角丸の画像を選択してください。');
+      }
       return radiusOf(context,rounded[0],geometry);
     });
-    await refresh();await persist(C.add(palette,'roundings',captured.value,$('rounding-fields').hidden?'':$('rounding-name').value,{mode:'radius',scale:captured.scale}));
+    if(captured.estimated&&!await confirmAction('推定した半径を登録しますか？',
+      '画像の透明な四隅から約 '+(captured.value*25.4/72).toFixed(2)+' mm と推定しました。','登録',true)){
+      status('登録を中止しました。');return;
+    }
+    await refresh();
+    // A previously applied radius was quantized to an integer OOXML adjustment.
+    // Re-registering the resulting picture should keep the more precise preset.
+    if(captured.short&&palette.roundings.some(item=>item.mode==='radius'&&item.value<=captured.short/2&&
+      Math.round(item.value/captured.short*100000)===Math.round(captured.value/captured.short*100000))){
+      status('登録済みです。','success');return;
+    }
+    await persist(C.add(palette,'roundings',captured.value,$('rounding-fields').hidden?'':$('rounding-name').value,{mode:'radius',scale:captured.scale}));
   }
   async function applyPaths(mode,distance=$('offset-mm').value){
     if(!window.FileStylePaths)throw new Error('file-style-paths.js を配置して開き直してください。');
